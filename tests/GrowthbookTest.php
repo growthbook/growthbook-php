@@ -1910,6 +1910,68 @@ final class GrowthbookTest extends TestCase
         $this->assertEquals(10, $timeout->getValue($gb2));
     }
 
+    /**
+     * The timeouts the HTTP client will actually enforce, as opposed to the SDK's own fields.
+     *
+     * @return array{0:mixed,1:mixed}
+     */
+    private function effectiveTimeouts(Growthbook $gb): array
+    {
+        $prop = (new \ReflectionClass($gb))->getProperty('httpClient');
+        $prop->setAccessible(true);
+        $client = $prop->getValue($gb);
+        $this->assertInstanceOf(\GuzzleHttp\Client::class, $client);
+
+        return [$client->getConfig('timeout'), $client->getConfig('connect_timeout')];
+    }
+
+    public function testFluentTimeoutsReachTheHttpClient(): void
+    {
+        $gb = Growthbook::create()->withApiTimeout(5)->withApiConnectTimeout(3);
+
+        $this->assertSame([5, 3], $this->effectiveTimeouts($gb));
+    }
+
+    public function testTimeoutSettersReachTheHttpClient(): void
+    {
+        $gb = new Growthbook();
+        $gb->setApiTimeout(7);
+        $gb->setApiConnectTimeout(4);
+
+        $this->assertSame([7, 4], $this->effectiveTimeouts($gb));
+    }
+
+    public function testWithApiTimeoutLeavesTheOriginalClientAlone(): void
+    {
+        $original = new Growthbook();
+        $original->withApiTimeout(10);
+
+        $this->assertSame([2, 2], $this->effectiveTimeouts($original));
+    }
+
+    public function testTimeoutOptionsGetTheSameMinimumAsTheSetters(): void
+    {
+        // 0 is "no timeout at all" to Guzzle, which is the hang a timeout exists to prevent
+        $gb = new Growthbook(['apiTimeout' => 0, 'apiConnectTimeout' => -1]);
+
+        $this->assertSame([1, 1], $this->effectiveTimeouts($gb));
+    }
+
+    public function testTimeoutSettersLeaveAnInjectedClientAlone(): void
+    {
+        $injected = $this->createMock(\Psr\Http\Client\ClientInterface::class);
+        $factory = $this->createMock(\Psr\Http\Message\RequestFactoryInterface::class);
+
+        $fromOptions = (new Growthbook(['httpClient' => $injected, 'requestFactory' => $factory]))
+            ->withApiTimeout(5);
+        $fromSetter = Growthbook::create()->withHttpClient($injected, $factory)->withApiTimeout(5);
+
+        $prop = (new \ReflectionClass(Growthbook::class))->getProperty('httpClient');
+        $prop->setAccessible(true);
+        $this->assertSame($injected, $prop->getValue($fromOptions));
+        $this->assertSame($injected, $prop->getValue($fromSetter));
+    }
+
     public function testCustomHttpClientIsNotOverridden(): void
     {
         $mockClient = $this->createMock(\Psr\Http\Client\ClientInterface::class);
@@ -1963,6 +2025,11 @@ final class GrowthbookTest extends TestCase
         $cache->method('get')->willReturn($staleData);
 
         $gb = Growthbook::create()->withCache($cache);
+        // Remove the client explicitly: with an HTTP library installed the SDK builds one, and
+        // this test would then hit the real CDN instead of exercising the no-client path
+        $prop = (new \ReflectionClass($gb))->getProperty('httpClient');
+        $prop->setAccessible(true);
+        $prop->setValue($gb, null);
         $gb->initialize('sdk-abc123');
 
         $this->assertTrue($gb->isOn('my-feature'));

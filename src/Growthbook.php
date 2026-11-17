@@ -75,6 +75,14 @@ class Growthbook implements LoggerAwareInterface
     private $httpClient = null;
 
     /**
+     * Whether $httpClient is the Guzzle client this SDK built from the timeout settings, as
+     * opposed to one the application injected. Only the former is rebuilt when a timeout changes.
+     *
+     * @var bool
+     */
+    private $ownsHttpClient = false;
+
+    /**
      * @var null|\Psr\Http\Message\RequestFactoryInterface;
      */
     public $requestFactory = null;
@@ -177,8 +185,10 @@ class Growthbook implements LoggerAwareInterface
         $this->decryptionKey = $options["decryptionKey"] ?? "";
 
         $this->cache = $options["cache"] ?? null;
-        $this->apiTimeout = $options["apiTimeout"] ?? self::DEFAULT_API_TIMEOUT;
-        $this->apiConnectTimeout = $options["apiConnectTimeout"] ?? self::DEFAULT_API_TIMEOUT;
+        // Through the setters so an option gets the same minimum as a fluent call: a 0 here
+        // used to reach Guzzle, where it means "no timeout at all"
+        $this->setApiTimeout($options["apiTimeout"] ?? self::DEFAULT_API_TIMEOUT);
+        $this->setApiConnectTimeout($options["apiConnectTimeout"] ?? self::DEFAULT_API_TIMEOUT);
         try {
             $this->httpClient = $options["httpClient"] ?? $this->createDefaultHttpClient();
             $this->requestFactory = $options["requestFactory"] ?? Psr17FactoryDiscovery::findRequestFactory();
@@ -436,6 +446,7 @@ class Growthbook implements LoggerAwareInterface
     public function setHttpClient(\Psr\Http\Client\ClientInterface $client, \Psr\Http\Message\RequestFactoryInterface $requestFactory): static
     {
         $this->httpClient = $client;
+        $this->ownsHttpClient = false;
         $this->requestFactory = $requestFactory;
         return $this;
     }
@@ -464,6 +475,7 @@ class Growthbook implements LoggerAwareInterface
     public function setApiTimeout(int $seconds): static
     {
         $this->apiTimeout = max(1, $seconds); // min 1 sec
+        $this->rebuildOwnedHttpClient();
         return $this;
     }
 
@@ -490,6 +502,7 @@ class Growthbook implements LoggerAwareInterface
     public function setApiConnectTimeout(int $seconds): static
     {
         $this->apiConnectTimeout = max(1, $seconds);
+        $this->rebuildOwnedHttpClient();
         return $this;
     }
 
@@ -2605,13 +2618,8 @@ class Growthbook implements LoggerAwareInterface
     {
         // Try to create Guzzle client with timeout if available
         if (class_exists(\GuzzleHttp\Client::class)) {
-            $client = new \GuzzleHttp\Client([
-                'timeout' => $this->apiTimeout,
-                'connect_timeout' => $this->apiConnectTimeout,
-            ]);
-
-            /** @var \Psr\Http\Client\ClientInterface $client */
-            return $client;
+            $this->ownsHttpClient = true;
+            return $this->createTimeoutBoundClient();
         }
 
         // Fallback to PSR-18 discovery
@@ -2625,6 +2633,28 @@ class Growthbook implements LoggerAwareInterface
         );
 
         return $client;
+    }
+
+    private function createTimeoutBoundClient(): \Psr\Http\Client\ClientInterface
+    {
+        $client = new \GuzzleHttp\Client([
+            'timeout' => $this->apiTimeout,
+            'connect_timeout' => $this->apiConnectTimeout,
+        ]);
+
+        /** @var \Psr\Http\Client\ClientInterface $client */
+        return $client;
+    }
+
+    /**
+     * Guzzle fixes its timeouts when it is constructed, so a timeout set after that only takes
+     * effect through a new client. A client the application injected is left alone.
+     */
+    private function rebuildOwnedHttpClient(): void
+    {
+        if ($this->ownsHttpClient) {
+            $this->httpClient = $this->createTimeoutBoundClient();
+        }
     }
     /**
      * @param string                                                   $key

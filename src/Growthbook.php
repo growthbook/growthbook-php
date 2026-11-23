@@ -111,10 +111,10 @@ class Growthbook implements LoggerAwareInterface
     private $usingDerivedStickyBucketAttributes;
     /** @var null|array<string, string> */
     private $stickyBucketAttributes = null;
-    /** @var int */
+    /** @var int|float Seconds; fractions are kept, so 0.5 means 500ms */
     private $apiTimeout = self::DEFAULT_API_TIMEOUT;
 
-    /** @var int */
+    /** @var int|float Seconds; fractions are kept, so 0.5 means 500ms */
     private $apiConnectTimeout = self::DEFAULT_API_TIMEOUT;
 
     /** @var PluginRegistry */
@@ -185,12 +185,14 @@ class Growthbook implements LoggerAwareInterface
         $this->decryptionKey = $options["decryptionKey"] ?? "";
 
         $this->cache = $options["cache"] ?? null;
-        // Through the setters so an option gets the same minimum as a fluent call: a 0 here
-        // used to reach Guzzle, where it means "no timeout at all"
-        $this->setApiTimeout($options["apiTimeout"] ?? self::DEFAULT_API_TIMEOUT);
-        $this->setApiConnectTimeout($options["apiConnectTimeout"] ?? self::DEFAULT_API_TIMEOUT);
+        // Same rule as the setters: a 0 here used to reach Guzzle, where it means "no timeout at all"
+        $this->apiTimeout = self::normalizeTimeout($options["apiTimeout"] ?? self::DEFAULT_API_TIMEOUT);
+        $this->apiConnectTimeout = self::normalizeTimeout($options["apiConnectTimeout"] ?? self::DEFAULT_API_TIMEOUT);
         try {
-            $this->httpClient = $options["httpClient"] ?? $this->createDefaultHttpClient();
+            $injectedClient = $options["httpClient"] ?? null;
+            $this->httpClient = $injectedClient ?? $this->createDefaultHttpClient();
+            // Only a Guzzle client the SDK built itself can be rebuilt when a timeout changes
+            $this->ownsHttpClient = $injectedClient === null && $this->httpClient instanceof \GuzzleHttp\Client;
             $this->requestFactory = $options["requestFactory"] ?? Psr17FactoryDiscovery::findRequestFactory();
         } catch (\Throwable $e) {
             // Ignore errors from discovery
@@ -469,23 +471,23 @@ class Growthbook implements LoggerAwareInterface
     /**
      * Set API request timeout in seconds
      * 
-     * @param int $seconds Timeout in seconds (default: 2)
+     * @param int|float $seconds Timeout in seconds, fractions allowed (default: 2); 0 or less becomes 1
      * @return static
      */
-    public function setApiTimeout(int $seconds): static
+    public function setApiTimeout(int|float $seconds): static
     {
-        $this->apiTimeout = max(1, $seconds); // min 1 sec
-        $this->rebuildOwnedHttpClient();
+        $this->apiTimeout = self::normalizeTimeout($seconds);
+        $this->applyTimeoutsToHttpClient();
         return $this;
     }
 
     /**
      * Set API request timeout in seconds
      *
-     * @param int $seconds Timeout in seconds (default: 2)
+     * @param int|float $seconds Timeout in seconds, fractions allowed (default: 2); 0 or less becomes 1
      * @return static
      */
-    public function withApiTimeout(int $seconds): static
+    public function withApiTimeout(int|float $seconds): static
     {
         $self = clone $this;
         $self->setApiTimeout($seconds);
@@ -496,23 +498,23 @@ class Growthbook implements LoggerAwareInterface
     /**
      * Set API connection timeout in seconds
      * 
-     * @param int $seconds Connection timeout in seconds (default: 2)
+     * @param int|float $seconds Connection timeout in seconds, fractions allowed (default: 2); 0 or less becomes 1
      * @return static
      */
-    public function setApiConnectTimeout(int $seconds): static
+    public function setApiConnectTimeout(int|float $seconds): static
     {
-        $this->apiConnectTimeout = max(1, $seconds);
-        $this->rebuildOwnedHttpClient();
+        $this->apiConnectTimeout = self::normalizeTimeout($seconds);
+        $this->applyTimeoutsToHttpClient();
         return $this;
     }
 
     /**
      * Set API connection timeout in seconds
      *
-     * @param int $seconds Connection timeout in seconds (default: 2)
+     * @param int|float $seconds Connection timeout in seconds, fractions allowed (default: 2); 0 or less becomes 1
      * @return static
      */
-    public function withApiConnectTimeout(int $seconds): static
+    public function withApiConnectTimeout(int|float $seconds): static
     {
         $self = clone $this;
         $self->setApiConnectTimeout($seconds);
@@ -2618,7 +2620,6 @@ class Growthbook implements LoggerAwareInterface
     {
         // Try to create Guzzle client with timeout if available
         if (class_exists(\GuzzleHttp\Client::class)) {
-            $this->ownsHttpClient = true;
             return $this->createTimeoutBoundClient();
         }
 
@@ -2648,14 +2649,34 @@ class Growthbook implements LoggerAwareInterface
 
     /**
      * Guzzle fixes its timeouts when it is constructed, so a timeout set after that only takes
-     * effect through a new client. A client the application injected is left alone.
+     * effect through a new client. Any other client keeps its own timeouts, and says so.
      */
-    private function rebuildOwnedHttpClient(): void
+    private function applyTimeoutsToHttpClient(): void
     {
         if ($this->ownsHttpClient) {
             $this->httpClient = $this->createTimeoutBoundClient();
+            return;
+        }
+        if ($this->httpClient !== null) {
+            $this->log(
+                LogLevel::WARNING,
+                "API timeout not applied: the HTTP client was not built by the SDK and keeps its own timeouts. " .
+                "Configure them on the client passed to withHttpClient()."
+            );
         }
     }
+
+    /**
+     * 0 means "no timeout at all" to Guzzle, so 0, negatives and non-finite values become 1 second
+     *
+     * @param int|float $seconds
+     * @return int|float
+     */
+    private static function normalizeTimeout(int|float $seconds): int|float
+    {
+        return is_finite((float) $seconds) && $seconds > 0 ? $seconds : 1;
+    }
+
     /**
      * @param string                                                   $key
      * @param int|null                                                 $bucketVersion

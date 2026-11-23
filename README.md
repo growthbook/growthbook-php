@@ -124,7 +124,9 @@ $growthbook = Growthbook\Growthbook::create()
   ->withApiConnectTimeout(3);
 ```
 
-If you provide your own HTTP client via `withHttpClient`, timeout configuration is your responsibility:
+Timeouts are in seconds and may be fractional (`0.5` is 500ms). `0` or a negative value becomes 1 second, because Guzzle reads `0` as "no timeout at all".
+
+If you provide your own HTTP client via `withHttpClient`, timeout configuration is your responsibility; the timeout options above do not change it, and a timeout set later logs a warning:
 ```php
 $growthbook = Growthbook\Growthbook::create()
   ->withHttpClient(

@@ -1972,6 +1972,94 @@ final class GrowthbookTest extends TestCase
         $this->assertSame($injected, $prop->getValue($fromSetter));
     }
 
+    public function testFractionalTimeoutsReachTheHttpClientWithoutDeprecations(): void
+    {
+        $deprecations = [];
+        set_error_handler(function (int $errno, string $errstr) use (&$deprecations): bool {
+            $deprecations[] = $errstr;
+            return true;
+        }, E_DEPRECATED);
+        try {
+            $fromOptions = new Growthbook(['apiTimeout' => 0.5, 'apiConnectTimeout' => 0.3]);
+            $fromSetters = Growthbook::create()->withApiTimeout(0.25)->withApiConnectTimeout(0.1);
+        } finally {
+            restore_error_handler();
+        }
+
+        $this->assertSame([], $deprecations);
+        $this->assertSame([0.5, 0.3], $this->effectiveTimeouts($fromOptions));
+        $this->assertSame([0.25, 0.1], $this->effectiveTimeouts($fromSetters));
+    }
+
+    public function testNegativeFractionalAndInfiniteTimeoutsGetTheMinimum(): void
+    {
+        $gb = Growthbook::create()->withApiTimeout(-0.5)->withApiConnectTimeout(INF);
+
+        $this->assertSame([1, 1], $this->effectiveTimeouts($gb));
+    }
+
+    /**
+     * @param \ArrayObject<int,string> $warnings receives every WARNING message
+     */
+    private function warningCollector(\ArrayObject $warnings): \Psr\Log\LoggerInterface
+    {
+        $logger = $this->createMock(\Psr\Log\LoggerInterface::class);
+        $logger->method('log')->willReturnCallback(function ($level, $message) use ($warnings): void {
+            if ($level === \Psr\Log\LogLevel::WARNING) {
+                $warnings[] = (string) $message;
+            }
+        });
+
+        return $logger;
+    }
+
+    public function testTimeoutOnAnInjectedClientIsReportedNotSilentlyIgnored(): void
+    {
+        /** @var \ArrayObject<int,string> $warnings */
+        $warnings = new \ArrayObject();
+        $logger = $this->warningCollector($warnings);
+        $injected = $this->createMock(\Psr\Http\Client\ClientInterface::class);
+        $factory = $this->createMock(\Psr\Http\Message\RequestFactoryInterface::class);
+
+        $gb = new Growthbook([
+            'logger' => $logger,
+            'httpClient' => $injected,
+            'requestFactory' => $factory,
+            'apiTimeout' => 5,
+        ]);
+        $this->assertSame([], $warnings->getArrayCopy(), 'Constructing with a client and timeouts is not a mistake');
+
+        $gb->setApiTimeout(5);
+        $this->assertCount(1, $warnings);
+        $this->assertStringContainsString('API timeout not applied', (string) $warnings[0]);
+    }
+
+    public function testAnInjectedGuzzleClientKeepsItsOwnTimeouts(): void
+    {
+        $injected = new \GuzzleHttp\Client(['timeout' => 9, 'connect_timeout' => 8]);
+        $factory = $this->createMock(\Psr\Http\Message\RequestFactoryInterface::class);
+
+        $gb = (new Growthbook(['httpClient' => $injected, 'requestFactory' => $factory]))
+            ->withApiTimeout(5)
+            ->withApiConnectTimeout(4);
+
+        $this->assertSame([9, 8], $this->effectiveTimeouts($gb));
+    }
+
+    public function testTimeoutOnTheSdkBuiltClientLogsNoWarning(): void
+    {
+        /** @var \ArrayObject<int,string> $warnings */
+        $warnings = new \ArrayObject();
+        $logger = $this->warningCollector($warnings);
+
+        $gb = new Growthbook(['logger' => $logger, 'apiTimeout' => 3]);
+        $gb->setApiTimeout(4);
+        $gb->setApiConnectTimeout(2);
+
+        $this->assertSame([], $warnings->getArrayCopy());
+        $this->assertSame([4, 2], $this->effectiveTimeouts($gb));
+    }
+
     public function testCustomHttpClientIsNotOverridden(): void
     {
         $mockClient = $this->createMock(\Psr\Http\Client\ClientInterface::class);

@@ -1215,6 +1215,33 @@ final class GrowthBookTrackingPluginTest extends TestCase
         $this->assertSame('application/json', $captured['Content-Type'], 'the plugin still sets its own');
     }
 
+    public function testDefaultIngestorHostIsUsEast1(): void
+    {
+        $capturedUrl = null;
+        $request = $this->createMock(\Psr\Http\Message\RequestInterface::class);
+        $request->method('withHeader')->willReturnSelf();
+        $request->method('withBody')->willReturnSelf();
+
+        $factory = $this->createMock(\Psr\Http\Message\RequestFactoryInterface::class);
+        $factory->method('createRequest')->willReturnCallback(function ($method, $url) use (&$capturedUrl, $request) {
+            $capturedUrl = (string) $url;
+            return $request;
+        });
+
+        $response = $this->createMock(\Psr\Http\Message\ResponseInterface::class);
+        $response->method('getStatusCode')->willReturn(200);
+        $client = $this->createMock(\Psr\Http\Client\ClientInterface::class);
+        $client->method('sendRequest')->willReturn($response);
+
+        $plugin = new GrowthBookTrackingPlugin(new GrowthBookTrackingPluginConfig(batchSize: 1), $client, $factory);
+        $plugin->initialize('sdk-test');
+
+        $exp = $this->makeExperiment('my-exp');
+        $plugin->onExperimentViewed($exp, $this->makeExperimentResult($exp), []);
+
+        $this->assertSame('https://us-east-1.gb-ingest.com/track?client_key=sdk-test', $capturedUrl);
+    }
+
     /**
      * @dataProvider rejectedIngestorHeaderProvider
      * @param array<array-key,mixed> $headers

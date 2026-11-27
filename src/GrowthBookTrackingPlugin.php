@@ -12,7 +12,7 @@ use Psr\Log\LogLevel;
  * and POSTs them to the GrowthBook ingest endpoint.
  *
  * Endpoint:  POST {ingestorHost}/track?client_key={clientKey}
- * Default host: https://us1.gb-ingest.com
+ * Default host: https://us-east-1.gb-ingest.com
  * Body: [...events]  (plain JSON array)
  *
  * Configure via GrowthBookTrackingPluginConfig.

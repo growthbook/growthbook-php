@@ -4,7 +4,7 @@ namespace Growthbook;
 
 class GrowthBookTrackingPluginConfig
 {
-    public const DEFAULT_INGESTOR_HOST     = "https://us1.gb-ingest.com";
+    public const DEFAULT_INGESTOR_HOST     = "https://us-east-1.gb-ingest.com";
     public const DEFAULT_BATCH_SIZE        = 100;
     public const DEFAULT_DEDUPE_CACHE_SIZE = 1000;
 

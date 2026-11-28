@@ -2166,6 +2166,44 @@ final class GrowthbookTest extends TestCase
         $this->assertEquals(3, $connectTimeout->getValue($gb));
     }
 
+    public function testTimeoutSettersApplyToDefaultHttpClient(): void
+    {
+        if (!class_exists(\GuzzleHttp\Client::class)) {
+            $this->markTestSkipped('Timeouts are only configured when Guzzle is installed');
+        }
+
+        $original = new Growthbook();
+        $gb = $original->withApiTimeout(5)->withApiConnectTimeout(3);
+
+        $ref = new \ReflectionClass(Growthbook::class);
+        $property = $ref->getProperty('httpClient');
+        $property->setAccessible(true);
+
+        $client = $property->getValue($gb);
+        $this->assertSame(5, $client->getConfig('timeout'));
+        $this->assertSame(3, $client->getConfig('connect_timeout'));
+
+        // The instance the copies were made from keeps its own timeouts
+        $this->assertSame(2, $property->getValue($original)->getConfig('timeout'));
+    }
+
+    public function testTimeoutSettersKeepCustomHttpClient(): void
+    {
+        $custom = $this->createMock(\Psr\Http\Client\ClientInterface::class);
+        $factory = $this->createMock(\Psr\Http\Message\RequestFactoryInterface::class);
+
+        $fromOptions = new Growthbook(['httpClient' => $custom, 'requestFactory' => $factory]);
+        $fromSetter = (new Growthbook())->withHttpClient($custom, $factory);
+
+        $property = (new \ReflectionClass(Growthbook::class))->getProperty('httpClient');
+        $property->setAccessible(true);
+
+        foreach ([$fromOptions, $fromSetter] as $gb) {
+            $gb->setApiTimeout(5)->setApiConnectTimeout(3);
+            $this->assertSame($custom, $property->getValue($gb));
+        }
+    }
+
     public function testSetApiTimeoutEnforcesMinimum(): void
     {
         $gb = new Growthbook();

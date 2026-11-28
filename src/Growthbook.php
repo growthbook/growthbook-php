@@ -75,6 +75,13 @@ class Growthbook implements LoggerAwareInterface
     private $httpClient = null;
 
     /**
+     * The client created by the SDK itself, if any
+     *
+     * @var null|\Psr\Http\Client\ClientInterface
+     */
+    private $defaultHttpClient = null;
+
+    /**
      * @var null|\Psr\Http\Message\RequestFactoryInterface;
      */
     public $requestFactory = null;
@@ -180,7 +187,7 @@ class Growthbook implements LoggerAwareInterface
         $this->apiTimeout = $options["apiTimeout"] ?? self::DEFAULT_API_TIMEOUT;
         $this->apiConnectTimeout = $options["apiConnectTimeout"] ?? self::DEFAULT_API_TIMEOUT;
         try {
-            $this->httpClient = $options["httpClient"] ?? $this->createDefaultHttpClient();
+            $this->httpClient = $options["httpClient"] ?? ($this->defaultHttpClient = $this->createDefaultHttpClient());
             $this->requestFactory = $options["requestFactory"] ?? Psr17FactoryDiscovery::findRequestFactory();
         } catch (\Throwable $e) {
             // Ignore errors from discovery
@@ -464,6 +471,7 @@ class Growthbook implements LoggerAwareInterface
     public function setApiTimeout(int $seconds): static
     {
         $this->apiTimeout = max(1, $seconds); // min 1 sec
+        $this->refreshDefaultHttpClient();
         return $this;
     }
 
@@ -490,6 +498,7 @@ class Growthbook implements LoggerAwareInterface
     public function setApiConnectTimeout(int $seconds): static
     {
         $this->apiConnectTimeout = max(1, $seconds);
+        $this->refreshDefaultHttpClient();
         return $this;
     }
 
@@ -2594,6 +2603,20 @@ class Growthbook implements LoggerAwareInterface
     public function loadFeatures(string $clientKey, string $apiHost = "", string $decryptionKey = ""): void
     {
         $this->initialize($clientKey, $apiHost, $decryptionKey);
+    }
+
+    /**
+     * Rebuild the SDK's own HTTP client so that it picks up the current timeouts.
+     * A client provided by the user is left untouched.
+     */
+    private function refreshDefaultHttpClient(): void
+    {
+        // Only the Guzzle default can be configured with timeouts
+        if ($this->defaultHttpClient === null || $this->httpClient !== $this->defaultHttpClient || !class_exists(\GuzzleHttp\Client::class)) {
+            return;
+        }
+
+        $this->httpClient = $this->defaultHttpClient = $this->createDefaultHttpClient();
     }
 
     /**

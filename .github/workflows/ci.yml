@@ -33,3 +33,20 @@ jobs:
 
       - name: Unit tests
         run: composer test
+
+  guzzle-timeouts:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+
+      - name: Install dev dependencies with Guzzle
+        run: composer require --dev --no-interaction guzzlehttp/guzzle:^7
+
+      - name: Test API timeout setters with Guzzle
+        run: vendor/bin/phpunit --fail-on-skipped --filter 'testTimeoutSetters(ApplyToDefaultHttpClient|KeepCustomHttpClient)$' tests

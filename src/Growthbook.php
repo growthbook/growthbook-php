@@ -2545,6 +2545,11 @@ class Growthbook implements LoggerAwareInterface
             foreach ($this->cacheKeyAttributes as $attr) {
                 $ca[$attr] = $attributes[$attr] ?? null;
             }
+            // The SDK-managed remote group ids stay part of the key with a custom attribute
+            // list, as in the JS SDK: otherwise users in different groups share a cached result
+            if (array_key_exists(RemoteSavedGroups::ATTRIBUTE, $attributes)) {
+                $ca[RemoteSavedGroups::ATTRIBUTE] = $attributes[RemoteSavedGroups::ATTRIBUTE];
+            }
         } else {
             $ca = $attributes;
         }

@@ -2809,6 +2809,32 @@ final class GrowthbookTest extends TestCase
         $this->assertNotSame($keyA, $keyC);
     }
 
+    public function testRemoteEvalCacheKeyKeepsRemoteGroupIdsWithCacheKeyAttributes(): void
+    {
+        $build = new \ReflectionMethod(Growthbook::class, 'buildRemoteEvalPayload');
+        $build->setAccessible(true);
+        $key = new \ReflectionMethod(Growthbook::class, 'getRemoteEvalCacheKey');
+        $key->setAccessible(true);
+        $url = 'https://proxy.example.com/api/eval/sdk-test';
+
+        /** @param string[]|null $remoteGroupIds */
+        $keyFor = function (?array $remoteGroupIds) use ($build, $key, $url): string {
+            $gb = new Growthbook([
+                'remoteEval' => true,
+                'cacheKeyAttributes' => ['id'],
+                'attributes' => ['id' => 'u1'],
+                'remoteGroupIds' => $remoteGroupIds,
+            ]);
+            return $key->invoke($gb, $url, $build->invoke($gb));
+        };
+
+        // Same key attributes, different groups: a shared cache must not hand one user's result to the other
+        $this->assertNotSame($keyFor(['grp_vip']), $keyFor([]));
+        // "In no group" is a different answer from "not resolved yet"
+        $this->assertNotSame($keyFor([]), $keyFor(null));
+        $this->assertSame($keyFor(['grp_vip']), $keyFor(['grp_vip']));
+    }
+
     public function testRemoteEvalCacheKeyIsOrderIndependent(): void
     {
         $gb = new Growthbook(['remoteEval' => true]);

@@ -236,6 +236,8 @@ $growthbook = new Growthbook\Growthbook([
 ]);
 ```
 
+Remote saved group ids (`__gb_remoteGroupIds`) stay part of the key even when they are not listed, so users in different groups never share a cached result.
+
 > Note: forced features are intentionally excluded from the cache key (they are applied client-side and the proxy does not filter on them).
 
 ### Re-evaluation when the context changes

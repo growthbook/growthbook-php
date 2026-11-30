@@ -3437,7 +3437,9 @@ final class GrowthbookTest extends TestCase
     public function testJustWrittenCacheEntryIsNeverRevalidatedEarly(): void
     {
         $cache = new InMemoryTestCache();
-        $this->seedFeatureCache($cache, 60); // a full TTL of life left -> probability 0
+        // A full TTL of life left. The window is half the TTL, not all of it: with a window of
+        // 60 a single clock tick before the loop left 59s, inside the window, and made this flaky
+        $this->seedFeatureCache($cache, 60);
         [$client, $factory] = $this->makeCountingHttp((string) json_encode(['features' => []]), $requests);
 
         for ($i = 0; $i < 20; $i++) {
@@ -3445,7 +3447,7 @@ final class GrowthbookTest extends TestCase
                 'httpClient' => $client,
                 'requestFactory' => $factory,
                 'cache' => $cache,
-                'cacheEarlyRevalidation' => 1.0,
+                'cacheEarlyRevalidation' => 0.5,
             ]))->initialize('sdk-test');
         }
 

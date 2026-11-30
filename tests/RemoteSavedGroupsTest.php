@@ -99,6 +99,30 @@ final class RemoteSavedGroupsTest extends TestCase
         $this->assertFalse($gb->isOn('not_in_vip'));
     }
 
+    public function testAnExperimentRuleTargetingARemoteGroupUsesTheIds(): void
+    {
+        // Experiment rules check their condition in runExperiment, not with the force rules
+        $features = [
+            'vip_experiment' => ['defaultValue' => false, 'rules' => [[
+                'key' => 'vip-exp',
+                'condition' => ['$savedGroup' => ['id' => 'grp_vip']],
+                'variations' => [false, true],
+                'weights' => [0, 1],
+                'hashAttribute' => 'account_id',
+            ]]],
+        ];
+
+        $in = $this->growthbook(['remoteGroupIds' => ['grp_vip'], 'features' => $features])->getFeature('vip_experiment');
+        $this->assertSame('experiment', $in->source);
+        $this->assertTrue($in->value);
+
+        foreach ([[], null] as $remoteGroupIds) {
+            $out = $this->growthbook(['remoteGroupIds' => $remoteGroupIds, 'features' => $features])->getFeature('vip_experiment');
+            $this->assertSame('defaultValue', $out->source, json_encode($remoteGroupIds) ?: '');
+            $this->assertFalse($out->value);
+        }
+    }
+
     public function testUnresolvedIdsFailEveryRuleUsingARemoteGroup(): void
     {
         $gb = $this->growthbook();

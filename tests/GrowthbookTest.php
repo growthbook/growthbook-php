@@ -3466,4 +3466,136 @@ final class GrowthbookTest extends TestCase
         $gb = $gb->withCacheEarlyRevalidation(-1.0);
         $this->assertSame(0.0, $gb->getCacheEarlyRevalidation());
     }
+
+    // ---------------------------------------------------------------------
+    // Forced refresh
+    // ---------------------------------------------------------------------
+
+    /**
+     * @return array<string,mixed>
+     */
+    private function featuresTurnedOff(): array
+    {
+        return ['features' => ['my-feature' => ['defaultValue' => false]], 'savedGroups' => []];
+    }
+
+    public function testForcedRefreshFetchesDespiteAFreshCacheAndUpdatesIt(): void
+    {
+        $cache = new InMemoryTestCache();
+        $this->seedFeatureCache($cache, 60);
+        [$client, $factory] = $this->makeCountingHttp((string) json_encode($this->featuresTurnedOff()), $requests);
+        $options = ['httpClient' => $client, 'requestFactory' => $factory, 'cache' => $cache, 'cacheEarlyRevalidation' => 0];
+
+        $gb = new Growthbook($options);
+        $gb->initialize('sdk-test');
+        $this->assertSame(0, $requests, 'a fresh cache is served without a request');
+        $this->assertTrue($gb->isOn('my-feature'));
+
+        $gb->refreshFeatures(true);
+        $this->assertSame(1, $requests);
+        $this->assertFalse($gb->isOn('my-feature'), 'the fetched payload replaces the cached one');
+
+        // Other requests sharing the cache get the new payload without fetching it themselves
+        $other = new Growthbook($options);
+        $other->initialize('sdk-test');
+        $this->assertSame(1, $requests);
+        $this->assertFalse($other->isOn('my-feature'));
+    }
+
+    public function testRefreshWithoutSkipCacheStillServesAFreshCache(): void
+    {
+        $cache = new InMemoryTestCache();
+        $this->seedFeatureCache($cache, 60);
+        [$client, $factory] = $this->makeCountingHttp((string) json_encode($this->featuresTurnedOff()), $requests);
+
+        $gb = new Growthbook(['httpClient' => $client, 'requestFactory' => $factory, 'cache' => $cache, 'cacheEarlyRevalidation' => 0]);
+        $gb->initialize('sdk-test');
+        $gb->refreshFeatures();
+
+        $this->assertSame(0, $requests);
+        $this->assertTrue($gb->isOn('my-feature'));
+    }
+
+    public function testForcedRefreshIgnoresTheFailureBackoff(): void
+    {
+        $cache = new InMemoryTestCache();
+        $this->seedFeatureCache($cache, -10);
+        [$client, $factory] = $this->makeCountingHttp(new \RuntimeException('api down'), $requests);
+
+        $gb = new Growthbook(['httpClient' => $client, 'requestFactory' => $factory, 'cache' => $cache]);
+        $gb->initialize('sdk-test');
+        $gb->initialize('sdk-test');
+        $this->assertSame(1, $requests, 'the second call is inside the backoff');
+
+        $gb->refreshFeatures(true);
+        $this->assertSame(2, $requests, 'a forced refresh always reaches the network');
+    }
+
+    public function testFailedForcedRefreshKeepsTheCachedFeaturesAndResetsItself(): void
+    {
+        $cache = new InMemoryTestCache();
+        $this->seedFeatureCache($cache, 60);
+        [$client, $factory] = $this->makeCountingHttp(new \RuntimeException('api down'), $requests);
+
+        $gb = new Growthbook([
+            'httpClient' => $client,
+            'requestFactory' => $factory,
+            'cache' => $cache,
+            'cacheEarlyRevalidation' => 0,
+            'apiFailureRetryDelay' => 0,
+        ]);
+        $gb->initialize('sdk-test');
+        $gb->refreshFeatures(true);
+        $this->assertSame(1, $requests);
+        $this->assertTrue($gb->isOn('my-feature'), 'the cached payload is the fallback');
+
+        // Only that one call was forced: the next initialize() is served from the fresh cache
+        $gb->initialize('sdk-test');
+        $this->assertSame(1, $requests);
+    }
+
+    public function testFailedForcedRefreshWithoutACacheKeepsTheLoadedFeatures(): void
+    {
+        [$client, $factory] = $this->makeCountingHttp(new \RuntimeException('api down'), $requests);
+
+        $gb = new Growthbook([
+            'httpClient' => $client,
+            'requestFactory' => $factory,
+            'features' => ['my-feature' => ['defaultValue' => true]],
+        ]);
+        $gb->initialize('sdk-test');
+        $gb->refreshFeatures(true);
+
+        $this->assertSame(2, $requests);
+        $this->assertTrue($gb->isOn('my-feature'));
+    }
+
+    public function testRefreshFeaturesBeforeInitializeThrows(): void
+    {
+        $this->expectException(\Exception::class);
+        $this->expectExceptionMessage('initialize()');
+
+        Growthbook::create()->refreshFeatures(true);
+    }
+
+    public function testForcedRefreshBypassesTheRemoteEvalCache(): void
+    {
+        $response = (string) json_encode(['features' => ['my-feature' => ['defaultValue' => true]], 'savedGroups' => []]);
+        [$client, $factory] = $this->makeRemoteEvalHttp($response, 200, $captured);
+
+        $gb = new Growthbook([
+            'remoteEval' => true,
+            'httpClient' => $client,
+            'requestFactory' => $factory,
+            'cache' => new InMemoryTestCache(),
+            'cacheEarlyRevalidation' => 0,
+        ]);
+        $gb->initialize('sdk-test', 'https://proxy.example.com');
+        $gb->refreshFeatures();
+        $this->assertSame(1, $captured['sendCount'], 'the second load is served from the cache');
+
+        $gb->refreshFeatures(true);
+        $this->assertSame(2, $captured['sendCount']);
+        $this->assertTrue($gb->isOn('my-feature'));
+    }
 }

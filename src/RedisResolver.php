@@ -5,7 +5,7 @@ namespace Growthbook;
 /**
  * A resolver for Growthbook::addRemoteSavedGroups, for remote saved groups loaded
  * into Redis by GrowthBook's loader: one `SMEMBERS gb:member:<attribute>:<value>`
- * per attribute value.
+ * per attribute value, sent in a single pipeline when the client supports one.
  *
  * Takes any object with `sMembers($key)`, such as a phpredis `\Redis` or a Predis
  * client (PHP method names are case-insensitive); the SDK doesn't depend on either.
@@ -55,18 +55,12 @@ class RedisResolver
             }
         }
 
-        $members = [];
+        $keys = [];
         foreach ($checks as [, $key]) {
-            if (array_key_exists($key, $members)) {
-                continue;
-            }
-            // @phpstan-ignore-next-line Any client with sMembers
-            $set = $this->redis->sMembers($key);
-            if (!is_array($set)) {
-                throw new \UnexpectedValueException('SMEMBERS did not return a list');
-            }
-            $members[$key] = array_map('strval', $set);
+            $keys[$key] = true;
         }
+        // Keys always start with "gb:member:", so PHP never turns them into integers
+        $members = $this->fetchMembers(array_keys($keys));
 
         // Checking for the expected id, not any id in the set, also keeps keys that
         // collide when attributes or values contain ":" (`a:b` + `c` and `a` + `b:c`)
@@ -78,6 +72,66 @@ class RedisResolver
             }
         }
         return $ids;
+    }
+
+    /**
+     * SMEMBERS for every key in one round trip when the client can pipeline:
+     * - phpredis `\Redis` (has `pipeline()` and `exec()`): pipeline mode, then exec();
+     * - Predis (has `pipeline()`, no `exec()` method): pipeline(callable) returns the replies.
+     * Any other client, such as phpredis `\RedisCluster` (no pipeline), gets one call per key.
+     *
+     * A failed SMEMBERS, or a reply count that doesn't match, throws, so the caller keeps
+     * the ids it had.
+     *
+     * @param string[] $keys
+     * @return array<string,string[]> Members by key
+     */
+    private function fetchMembers(array $keys): array
+    {
+        if ($keys === []) {
+            return [];
+        }
+
+        $redis = $this->redis;
+        if (count($keys) > 1 && method_exists($redis, 'pipeline')) {
+            if (method_exists($redis, 'exec')) {
+                $pipe = $redis->pipeline();
+                if (!is_object($pipe)) {
+                    throw new \UnexpectedValueException('Redis pipeline could not be started');
+                }
+                foreach ($keys as $key) {
+                    // @phpstan-ignore-next-line phpredis
+                    $pipe->sMembers($key);
+                }
+                // @phpstan-ignore-next-line phpredis
+                $replies = $pipe->exec();
+            } else {
+                $replies = $redis->pipeline(function ($pipe) use ($keys): void {
+                    foreach ($keys as $key) {
+                        $pipe->sMembers($key);
+                    }
+                });
+            }
+        } else {
+            $replies = [];
+            foreach ($keys as $key) {
+                // @phpstan-ignore-next-line Any client with sMembers
+                $replies[] = $redis->sMembers($key);
+            }
+        }
+
+        if (!is_array($replies) || count($replies) !== count($keys)) {
+            throw new \UnexpectedValueException('SMEMBERS pipeline did not return one reply per key');
+        }
+
+        $members = [];
+        foreach (array_values($replies) as $i => $set) {
+            if (!is_array($set)) {
+                throw new \UnexpectedValueException('SMEMBERS did not return a list');
+            }
+            $members[$keys[$i]] = array_map('strval', $set);
+        }
+        return $members;
     }
 
     /**

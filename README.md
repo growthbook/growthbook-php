@@ -188,7 +188,7 @@ $growthbook = $growthbook->withSavedGroups($savedGroups);
 
 A **remote** saved group keeps its members outside the payload, for lists too large to ship (millions of ids). The payload only says which attribute the group is about, `{"type": "remote", "attributeKey": "account_id"}`, so the SDK needs the ids of the groups the user is in. Conditions read them as the `__gb_remoteGroupIds` attribute, and remote evaluation sends them too.
 
-Resolve them per user with `addRemoteSavedGroups()` (or `withRemoteSavedGroups()` for a copy). `RedisResolver` reads the sets GrowthBook's loader writes to Redis (`SMEMBERS gb:member:<attribute>:<value>`) through any client with `sMembers`, such as phpredis or Predis; any callable `(array $attributes, array $groups): array` works as a resolver:
+Resolve them per user with `addRemoteSavedGroups()` (or `withRemoteSavedGroups()` for a copy). `RedisResolver` reads the sets GrowthBook's loader writes to Redis (`SMEMBERS gb:member:<attribute>:<value>`) through any client with `sMembers`, such as phpredis or Predis, in a single pipeline when the client supports one (phpredis `\Redis`, Predis; `\RedisCluster` gets one call per key); any callable `(array $attributes, array $groups): array` works as a resolver:
 
 ```php
 $growthbook = $growthbook

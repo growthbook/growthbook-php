@@ -382,6 +382,65 @@ final class RemoteSavedGroupsTest extends TestCase
         (new RedisResolver($redis))(['account_id' => 'a1'], [$this->groups()[0]]);
     }
 
+    public function testRedisResolverPipelinesWithAPhpredisStyleClient(): void
+    {
+        $redis = new FakePhpRedis(['gb:member:account_id:p1' => ['grp_vip'], 'gb:member:account_id:a2' => ['grp_vip']]);
+        $ids = (new RedisResolver($redis))(['account_id' => ['a1', 'a2'], 'parent_id' => 'p1'], $this->groups());
+
+        $this->assertSame(['grp_vip', 'grp_vip:parent_id'], $ids);
+        $this->assertSame(1, $redis->roundTrips);
+        $this->assertSame(['gb:member:account_id:a1', 'gb:member:account_id:a2', 'gb:member:account_id:p1'], $redis->keys);
+    }
+
+    public function testRedisResolverPipelinesWithAPredisStyleClient(): void
+    {
+        $redis = new FakePredis(['gb:member:account_id:p1' => ['grp_vip'], 'gb:member:account_id:a2' => ['grp_vip']]);
+        $ids = (new RedisResolver($redis))(['account_id' => ['a1', 'a2'], 'parent_id' => 'p1'], $this->groups());
+
+        $this->assertSame(['grp_vip', 'grp_vip:parent_id'], $ids);
+        $this->assertSame(1, $redis->roundTrips);
+        $this->assertSame(['gb:member:account_id:a1', 'gb:member:account_id:a2', 'gb:member:account_id:p1'], $redis->keys);
+    }
+
+    public function testRedisResolverSkipsThePipelineForASingleKey(): void
+    {
+        $redis = new FakePhpRedis(['gb:member:account_id:a1' => ['grp_vip']]);
+        $this->assertSame(['grp_vip'], (new RedisResolver($redis))(['account_id' => 'a1'], [$this->groups()[0]]));
+        $this->assertSame(0, $redis->pipelines);
+        $this->assertSame(1, $redis->roundTrips);
+    }
+
+    /**
+     * @return array<string,array{0:mixed}>
+     */
+    public function failedPipelineReplies(): array
+    {
+        return [
+            'exec fails' => [false],
+            'one SMEMBERS fails' => [[['grp_vip'], false]],
+            'too few replies' => [[['grp_vip']]],
+        ];
+    }
+
+    /**
+     * @dataProvider failedPipelineReplies
+     * @param mixed $replies
+     */
+    public function testRedisResolverFailsWhenThePipelineFails($replies): void
+    {
+        $redis = new FakePhpRedis([], $replies);
+        $this->expectException(\UnexpectedValueException::class);
+        (new RedisResolver($redis))(['account_id' => ['a1', 'a2']], [$this->groups()[0]]);
+    }
+
+    public function testRedisResolverPipelineFailureLeavesTheIdsAlone(): void
+    {
+        $gb = $this->growthbook(['remoteGroupIds' => ['grp_vip']])
+            ->withAttributes(['account_id' => ['a1', 'a2']])
+            ->addRemoteSavedGroups(new RedisResolver(new FakePhpRedis([], false)));
+        $this->assertSame(['grp_vip'], $gb->getRemoteGroupIds());
+    }
+
     public function testRedisResolverWorksThroughAddRemoteSavedGroups(): void
     {
         $gb = $this->growthbook()->addRemoteSavedGroups(new RedisResolver($this->redis(['gb:member:account_id:a1' => ['grp_vip']])));
@@ -414,6 +473,129 @@ final class FakeRedis
     public function sMembers(string $key): array
     {
         $this->keys[] = $key;
+        return $this->sets[$key] ?? [];
+    }
+}
+
+/**
+ * Like phpredis \Redis: pipeline() switches to pipeline mode, sMembers() queues, exec()
+ * sends everything in one round trip
+ */
+final class FakePhpRedis
+{
+    /** @var string[] */
+    public $keys = [];
+    /** @var int */
+    public $roundTrips = 0;
+    /** @var int */
+    public $pipelines = 0;
+    /** @var array<string,array<mixed>> */
+    private $sets;
+    /** @var mixed What exec() returns instead of the replies, when set */
+    private $execReplies;
+    /** @var bool */
+    private $hasExecReplies;
+    /** @var bool */
+    private $pipelining = false;
+
+    /**
+     * @param array<string,array<mixed>> $sets
+     * @param mixed $execReplies
+     */
+    public function __construct(array $sets, $execReplies = null)
+    {
+        $this->sets = $sets;
+        $this->execReplies = $execReplies;
+        $this->hasExecReplies = func_num_args() > 1;
+    }
+
+    public function pipeline(): self
+    {
+        $this->pipelining = true;
+        $this->pipelines++;
+        return $this;
+    }
+
+    /**
+     * @return self|array<mixed>
+     */
+    public function sMembers(string $key)
+    {
+        $this->keys[] = $key;
+        if ($this->pipelining) {
+            return $this;
+        }
+        $this->roundTrips++;
+        return $this->sets[$key] ?? [];
+    }
+
+    /**
+     * @return mixed
+     */
+    public function exec()
+    {
+        $this->pipelining = false;
+        $this->roundTrips++;
+        if ($this->hasExecReplies) {
+            return $this->execReplies;
+        }
+        return array_map(function (string $key): array {
+            return $this->sets[$key] ?? [];
+        }, $this->keys);
+    }
+}
+
+/**
+ * Like a Predis client: pipeline(callable) runs the queued commands in one round trip and
+ * returns their replies; there is no exec() method (EXEC goes through __call)
+ */
+final class FakePredis
+{
+    /** @var string[] */
+    public $keys = [];
+    /** @var int */
+    public $roundTrips = 0;
+    /** @var array<string,array<mixed>> */
+    private $sets;
+
+    /**
+     * @param array<string,array<mixed>> $sets
+     */
+    public function __construct(array $sets)
+    {
+        $this->sets = $sets;
+    }
+
+    /**
+     * @return array<mixed>
+     */
+    public function pipeline(callable $callback): array
+    {
+        $queued = new class () {
+            /** @var string[] */
+            public $keys = [];
+
+            public function sMembers(string $key): self
+            {
+                $this->keys[] = $key;
+                return $this;
+            }
+        };
+        $callback($queued);
+        $this->roundTrips++;
+        $this->keys = array_merge($this->keys, $queued->keys);
+        return array_map(function (string $key): array {
+            return $this->sets[$key] ?? [];
+        }, $queued->keys);
+    }
+
+    /**
+     * @return array<mixed>
+     */
+    public function sMembers(string $key): array
+    {
+        $this->keys[] = $key;
+        $this->roundTrips++;
         return $this->sets[$key] ?? [];
     }
 }

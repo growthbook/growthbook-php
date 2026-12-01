@@ -75,10 +75,11 @@ class RedisResolver
     }
 
     /**
-     * SMEMBERS for every key in one round trip when the client can pipeline:
-     * - phpredis `\Redis` (has `pipeline()` and `exec()`): pipeline mode, then exec();
-     * - Predis (has `pipeline()`, no `exec()` method): pipeline(callable) returns the replies.
-     * Any other client, such as phpredis `\RedisCluster` (no pipeline), gets one call per key.
+     * SMEMBERS for every key, in one round trip when the client can pipeline (see
+     * pipelineReplies()). Any other client, such as phpredis `\RedisCluster` (no pipeline),
+     * gets one call per key, and so does a client whose pipeline throws: Laravel's
+     * PhpRedisClusterConnection has pipeline(), but it calls RedisCluster::pipeline(),
+     * which doesn't exist.
      *
      * A failed SMEMBERS, or a reply count that doesn't match, throws, so the caller keeps
      * the ids it had.
@@ -92,31 +93,19 @@ class RedisResolver
             return [];
         }
 
-        $redis = $this->redis;
-        if (count($keys) > 1 && method_exists($redis, 'pipeline')) {
-            if (method_exists($redis, 'exec')) {
-                $pipe = $redis->pipeline();
-                if (!is_object($pipe)) {
-                    throw new \UnexpectedValueException('Redis pipeline could not be started');
-                }
-                foreach ($keys as $key) {
-                    // @phpstan-ignore-next-line phpredis
-                    $pipe->sMembers($key);
-                }
-                // @phpstan-ignore-next-line phpredis
-                $replies = $pipe->exec();
-            } else {
-                $replies = $redis->pipeline(function ($pipe) use ($keys): void {
-                    foreach ($keys as $key) {
-                        $pipe->sMembers($key);
-                    }
-                });
+        $replies = null;
+        if (count($keys) > 1 && method_exists($this->redis, 'pipeline')) {
+            try {
+                $replies = $this->pipelineReplies($keys);
+            } catch (\Throwable $e) {
+                // Falls back to one call per key below
             }
-        } else {
+        }
+        if ($replies === null) {
             $replies = [];
             foreach ($keys as $key) {
                 // @phpstan-ignore-next-line Any client with sMembers
-                $replies[] = $redis->sMembers($key);
+                $replies[] = $this->redis->sMembers($key);
             }
         }
 
@@ -132,6 +121,38 @@ class RedisResolver
             $members[$keys[$i]] = array_map('strval', $set);
         }
         return $members;
+    }
+
+    /**
+     * SMEMBERS for every key in one pipeline:
+     * - phpredis `\Redis` (has `pipeline()` and `exec()`): pipeline mode, then exec();
+     * - Predis (has `pipeline()`, no `exec()` method): pipeline(callable) returns the replies.
+     *
+     * @param string[] $keys
+     * @return mixed The replies, checked by the caller
+     */
+    private function pipelineReplies(array $keys)
+    {
+        $redis = $this->redis;
+        if (method_exists($redis, 'exec')) {
+            // @phpstan-ignore-next-line phpredis
+            $pipe = $redis->pipeline();
+            if (!is_object($pipe)) {
+                throw new \UnexpectedValueException('Redis pipeline could not be started');
+            }
+            foreach ($keys as $key) {
+                // @phpstan-ignore-next-line phpredis
+                $pipe->sMembers($key);
+            }
+            // @phpstan-ignore-next-line phpredis
+            return $pipe->exec();
+        }
+        // @phpstan-ignore-next-line Predis
+        return $redis->pipeline(function ($pipe) use ($keys): void {
+            foreach ($keys as $key) {
+                $pipe->sMembers($key);
+            }
+        });
     }
 
     /**

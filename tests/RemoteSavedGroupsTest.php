@@ -434,6 +434,16 @@ final class RemoteSavedGroupsTest extends TestCase
         $this->assertSame(1, $redis->roundTrips);
     }
 
+    public function testRedisResolverFallsBackToOneCallPerKeyWhenThePipelineThrows(): void
+    {
+        $redis = new FakeLaravelPhpRedisCluster(['gb:member:account_id:p1' => ['grp_vip'], 'gb:member:account_id:a2' => ['grp_vip']]);
+        $ids = (new RedisResolver($redis))(['account_id' => ['a1', 'a2'], 'parent_id' => 'p1'], $this->groups());
+
+        $this->assertSame(['grp_vip', 'grp_vip:parent_id'], $ids);
+        $this->assertSame(1, $redis->pipelines);
+        $this->assertSame(['gb:member:account_id:a1', 'gb:member:account_id:a2', 'gb:member:account_id:p1'], $redis->keys);
+    }
+
     /**
      * @return array<string,array{0:mixed}>
      */
@@ -620,6 +630,51 @@ final class FakePredis
     {
         $this->keys[] = $key;
         $this->roundTrips++;
+        return $this->sets[$key] ?? [];
+    }
+}
+
+/**
+ * Like Laravel's PhpRedisClusterConnection: pipeline() is inherited from PhpRedisConnection
+ * and calls RedisCluster::pipeline(), which doesn't exist; other commands go through __call
+ */
+final class FakeLaravelPhpRedisCluster
+{
+    /** @var string[] */
+    public $keys = [];
+    /** @var int */
+    public $pipelines = 0;
+    /** @var array<string,array<mixed>> */
+    private $sets;
+
+    /**
+     * @param array<string,array<mixed>> $sets
+     */
+    public function __construct(array $sets)
+    {
+        $this->sets = $sets;
+    }
+
+    /**
+     * @return never
+     */
+    public function pipeline(?callable $callback = null)
+    {
+        $this->pipelines++;
+        throw new \Error('Call to undefined method RedisCluster::pipeline()');
+    }
+
+    /**
+     * @param array<mixed> $arguments
+     * @return array<mixed>
+     */
+    public function __call(string $method, array $arguments): array
+    {
+        if (strtolower($method) !== 'smembers') {
+            throw new \BadMethodCallException($method);
+        }
+        $key = (string) $arguments[0];
+        $this->keys[] = $key;
         return $this->sets[$key] ?? [];
     }
 }

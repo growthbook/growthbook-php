@@ -117,6 +117,18 @@ $growthbook = new Growthbook\Growthbook([
 
 Both apply to the features request and, in remote evaluation mode, to the eval request.
 
+#### Forcing a refresh
+
+To fetch features right now, for example from a webhook that fires when features change, call `refreshFeatures(true)` after `initialize()`:
+
+```php
+$growthbook->refreshFeatures(true);
+```
+
+The request always goes to the API, even if the cached payload is still fresh or the SDK is backing off after a failure, and the response replaces the cached payload, so every other request sharing the cache picks it up. If the request fails, the features already loaded stay in place. Without `true`, `refreshFeatures()` loads features the same way `initialize()` does, which suits long-running workers that keep one instance across requests.
+
+There is no automatic retry: a PHP request has no background thread to wait in, so the next request simply tries again, after the `apiFailureRetryDelay` backoff.
+
 To load features, we require a PSR-17 (HttpClient) and PSR-18 (RequestFactoryInterface) compatible library like Guzzle to be installed.
 
 We will auto-discover most HTTP libraries without any configuration required, but if you prefer to specify it explicitly, you can use the `withHttpClient` method. Note - you'll need to specify both an `HttpClient` and a `RequestFactoryInterface` implementation.

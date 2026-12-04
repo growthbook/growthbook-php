@@ -152,6 +152,14 @@ class Growthbook implements LoggerAwareInterface
     private $cacheEarlyRevalidation = 0.1;
 
     /**
+     * Set for the duration of refreshFeatures(true) only: ignore cache freshness and the failure
+     * backoff so the fetch always reaches the network.
+     *
+     * @var bool
+     */
+    private $skipCache = false;
+
+    /**
      * @param array<string, mixed> $options
      * @return static
      * @phpstan-return static
@@ -2498,6 +2506,33 @@ class Growthbook implements LoggerAwareInterface
     }
 
     /**
+     * Fetch features again for the connection initialize() set up.
+     *
+     * With $skipCache, the request always goes to the network, even if the cached payload is still
+     * fresh or the API is in its failure backoff, and the response replaces the shared cache so
+     * other requests pick it up. If the request fails, the features already loaded are kept.
+     * Without it, this behaves like calling initialize() again.
+     *
+     * @param bool $skipCache
+     * @return void
+     * @throws ClientExceptionInterface
+     * @throws Exception
+     */
+    public function refreshFeatures(bool $skipCache = false): void
+    {
+        if (!$this->clientKey) {
+            throw new Exception("Call initialize() before refreshFeatures().");
+        }
+
+        $this->skipCache = $skipCache;
+        try {
+            $this->initialize($this->clientKey, $this->apiHost, $this->decryptionKey);
+        } finally {
+            $this->skipCache = false;
+        }
+    }
+
+    /**
      * @param string $clientKey
      * @param string $apiHost
      * @param string $decryptionKey
@@ -2538,6 +2573,11 @@ class Growthbook implements LoggerAwareInterface
                 $decoded = json_decode($cachedResponse, true);
                 if (is_array($decoded)) {
                     $isFresh = isset($decoded['expiresAt']) && $decoded['expiresAt'] > time();
+                    if ($isFresh && $this->skipCache) {
+                        // Kept as the fallback, but not served: a forced refresh always fetches
+                        $this->log(LogLevel::DEBUG, "Forced refresh, not serving cached features", ["url" => $url]);
+                        $isFresh = false;
+                    }
                     if ($isFresh && $this->shouldRevalidateEarly((int) $decoded['expiresAt'])) {
                         // Still fresh, but close enough to expiry that this request takes the
                         // refresh on itself - see shouldRevalidateEarly()
@@ -2561,7 +2601,7 @@ class Growthbook implements LoggerAwareInterface
             }
         }
 
-        if ($cachedData !== null && $this->isInFetchFailureBackoff($url)) {
+        if ($cachedData !== null && !$this->skipCache && $this->isInFetchFailureBackoff($url)) {
             $this->log(LogLevel::INFO, "Skipping API after a recent failure, using cached features", ["url" => $url]);
             if (array_key_exists("features", $cachedData) && is_array($cachedData['features'])) {
                 $this->setFeatures($cachedData['features']);
@@ -2870,6 +2910,10 @@ class Growthbook implements LoggerAwareInterface
                 $decoded = json_decode($cachedResponse, true);
                 if (is_array($decoded)) {
                     $isFresh = isset($decoded['expiresAt']) && $decoded['expiresAt'] > time();
+                    if ($isFresh && $this->skipCache) {
+                        $this->log(LogLevel::DEBUG, "Forced refresh, not serving cached remote eval features", ["url" => $url]);
+                        $isFresh = false;
+                    }
                     if ($isFresh && $this->shouldRevalidateEarly((int) $decoded['expiresAt'])) {
                         $this->log(LogLevel::DEBUG, "Revalidating cached remote eval features early", ["url" => $url]);
                         $isFresh = false;
@@ -2883,7 +2927,7 @@ class Growthbook implements LoggerAwareInterface
             }
         }
 
-        if ($cachedData !== null && $this->isInFetchFailureBackoff($url)) {
+        if ($cachedData !== null && !$this->skipCache && $this->isInFetchFailureBackoff($url)) {
             $this->log(LogLevel::INFO, "Skipping remote eval after a recent failure, using cached features", ["url" => $url]);
             $this->applyRemoteEvalData($cachedData, "cache");
             return;

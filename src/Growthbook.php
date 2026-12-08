@@ -1068,7 +1068,9 @@ class Growthbook implements LoggerAwareInterface
             $this->warnIfRemoteGroupIdsMissing();
         }
         $result = $this->evaluateFeature($key, $stack);
-        if (empty($stack)) {
+        // An override is the application's own value, not usage worth reporting: the feature usage
+        // callback skips it too, and so does the JS SDK
+        if (empty($stack) && !array_key_exists($key, $this->forcedFeatures)) {
             $this->reportFeatureUsageToPlugins($key, $result);
         }
         return $result;
@@ -1081,6 +1083,17 @@ class Growthbook implements LoggerAwareInterface
      */
     private function evaluateFeature(string $key, array $stack): FeatureResult
     {
+        // Before the unknown-feature check, as in the JS SDK: an override applies even to a key
+        // the payload does not have (yet), instead of being silently ignored
+        if (array_key_exists($key, $this->forcedFeatures)) {
+            $this->log(LogLevel::DEBUG, "Feature Forced - $key", [
+                "feature" => $key,
+                "result" => $this->forcedFeatures[$key],
+            ]);
+
+            return $this->forcedFeatures[$key];
+        }
+
         if (!array_key_exists($key, $this->features)) {
             $this->log(LogLevel::DEBUG, "Unknown feature - $key");
             $result = new FeatureResult(null, "unknownFeature");
@@ -1099,16 +1112,6 @@ class Growthbook implements LoggerAwareInterface
             return $result;
         }
         $stack[] = $key;
-
-        // Check if the feature is forced
-        if (array_key_exists($key, $this->forcedFeatures)) {
-            $this->log(LogLevel::DEBUG, "Feature Forced - $key", [
-                "feature" => $key,
-                "result" => $this->forcedFeatures[$key],
-            ]);
-
-            return $this->forcedFeatures[$key];
-        }
 
         if ($feature->rules) {
             foreach ($feature->rules as $rule) {

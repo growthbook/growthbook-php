@@ -97,6 +97,8 @@ If the GrowthBook API is unavailable and an expired cache exists, the SDK will a
 
 The cached data is stored with a hard TTL of 10× the configured TTL, so stale data remains available as a fallback for that duration.
 
+It works the other way round too: if the features cache itself fails (a read or a write throws, or a write is reported as failed), the SDK logs a warning and keeps the features it got from the API.
+
 To load features, we require a PSR-17 (HttpClient) and PSR-18 (RequestFactoryInterface) compatible library like Guzzle to be installed.
 
 We will auto-discover most HTTP libraries without any configuration required, but if you prefer to specify it explicitly, you can use the `withHttpClient` method. Note - you'll need to specify both an `HttpClient` and a `RequestFactoryInterface` implementation.

@@ -2960,4 +2960,198 @@ final class GrowthbookTest extends TestCase
 
         $this->assertTrue($gb->isOn('my-feature'));
     }
+
+    /**
+     * @return array{0: \Psr\Log\LoggerInterface, 1: \ArrayObject<int, array{0: string, 1: string}>}
+     */
+    private function captureLogs(): array
+    {
+        $logs = new \ArrayObject();
+        $logger = $this->createMock(\Psr\Log\LoggerInterface::class);
+        $logger->method('log')->willReturnCallback(function ($level, $message) use ($logs) {
+            $logs->append([(string) $level, (string) $message]);
+        });
+        return [$logger, $logs];
+    }
+
+    /**
+     * @param \ArrayObject<int, array{0: string, 1: string}> $logs
+     */
+    private function hasLog(\ArrayObject $logs, string $level, string $message): bool
+    {
+        foreach ($logs as [$logLevel, $logMessage]) {
+            if ($logLevel === $level && $logMessage === $message) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private function staleCacheThatCannotBeWritten(): \Psr\SimpleCache\CacheInterface
+    {
+        $cache = $this->createMock(\Psr\SimpleCache\CacheInterface::class);
+        $cache->method('get')->willReturn(json_encode([
+            'features' => ['my-feature' => ['defaultValue' => false]],
+            'savedGroups' => [],
+            'expiresAt' => time() - 100,
+        ]));
+        $cache->method('set')->willThrowException(new \RuntimeException('cache backend is down'));
+        return $cache;
+    }
+
+    public function testAFailedCacheWriteKeepsTheFreshPayload(): void
+    {
+        [$logger, $logs] = $this->captureLogs();
+        $response = json_encode(['features' => ['my-feature' => ['defaultValue' => true]]]);
+        [$client, $factory] = $this->makeRemoteEvalHttp((string) $response, 200, $captured);
+
+        $gb = new Growthbook([
+            'httpClient' => $client,
+            'requestFactory' => $factory,
+            'cache' => $this->staleCacheThatCannotBeWritten(),
+            'logger' => $logger,
+        ]);
+        $gb->initialize('sdk-abc123');
+
+        // Not swapped for the stale `false` the cache still holds
+        $this->assertTrue($gb->isOn('my-feature'));
+        $this->assertTrue($this->hasLog($logs, \Psr\Log\LogLevel::WARNING, 'Could not write features to cache'));
+        $this->assertFalse($this->hasLog($logs, \Psr\Log\LogLevel::ERROR, 'Failed to fetch features from API'));
+        $this->assertFalse($this->hasLog($logs, \Psr\Log\LogLevel::INFO, 'Cache features and saved groups'));
+    }
+
+    public function testAFailedCacheWriteDoesNotStoreTheETag(): void
+    {
+        // The cache still holds the older payload after a failed write. Sending this response's
+        // ETag next time would let a 304 bring that older payload back as current.
+        $respStream = $this->createMock(\Psr\Http\Message\StreamInterface::class);
+        $respStream->method('getContents')->willReturn(json_encode(['features' => ['my-feature' => ['defaultValue' => true]]]));
+        $mockResponse = $this->createMock(\Psr\Http\Message\ResponseInterface::class);
+        $mockResponse->method('getStatusCode')->willReturn(200);
+        $mockResponse->method('getBody')->willReturn($respStream);
+        $mockResponse->method('hasHeader')->with('ETag')->willReturn(true);
+        $mockResponse->method('getHeader')->with('ETag')->willReturn(['"fresh-etag"']);
+
+        $mockClient = $this->createMock(\Psr\Http\Client\ClientInterface::class);
+        $mockClient->method('sendRequest')->willReturn($mockResponse);
+
+        $sentHeaders = [];
+        $mockRequest = $this->createMock(\Psr\Http\Message\RequestInterface::class);
+        $mockRequest->method('withHeader')->willReturnCallback(function ($name) use (&$sentHeaders, &$mockRequest) {
+            $sentHeaders[] = $name;
+            return $mockRequest;
+        });
+        $mockFactory = $this->createMock(\Psr\Http\Message\RequestFactoryInterface::class);
+        $mockFactory->method('createRequest')->willReturn($mockRequest);
+
+        $gb = new Growthbook([
+            'httpClient' => $mockClient,
+            'requestFactory' => $mockFactory,
+            'cache' => $this->staleCacheThatCannotBeWritten(),
+        ]);
+
+        $gb->initialize('sdk-abc123');
+        $this->assertTrue($gb->isOn('my-feature'));
+
+        $sentHeaders = [];
+        $gb->initialize('sdk-abc123');
+        $this->assertNotContains('If-None-Match', $sentHeaders);
+    }
+
+    public function testAFailedCacheWriteKeepsTheFreshRemoteEvalPayload(): void
+    {
+        [$logger, $logs] = $this->captureLogs();
+        $response = json_encode(['features' => ['my-feature' => ['defaultValue' => true]]]);
+        [$client, $factory] = $this->makeRemoteEvalHttp((string) $response, 200, $captured);
+
+        $gb = new Growthbook([
+            'remoteEval' => true,
+            'httpClient' => $client,
+            'requestFactory' => $factory,
+            'cache' => $this->staleCacheThatCannotBeWritten(),
+            'logger' => $logger,
+        ]);
+        $gb->initialize('sdk-test', 'https://proxy.example.com');
+
+        $this->assertTrue($gb->isOn('my-feature'));
+        $this->assertTrue($this->hasLog($logs, \Psr\Log\LogLevel::WARNING, 'Could not write features to cache'));
+        $this->assertFalse($this->hasLog($logs, \Psr\Log\LogLevel::ERROR, 'Failed to fetch remote eval features from API'));
+    }
+
+    public function testAFailedCacheWriteOnA304IsNotReportedAsAFailedFetch(): void
+    {
+        [$logger, $logs] = $this->captureLogs();
+        [$client, $factory] = $this->makeRemoteEvalHttp('', 304, $captured);
+
+        $gb = new Growthbook([
+            'httpClient' => $client,
+            'requestFactory' => $factory,
+            'cache' => $this->staleCacheThatCannotBeWritten(),
+            'logger' => $logger,
+        ]);
+        $gb->initialize('sdk-abc123');
+
+        $this->assertArrayHasKey('my-feature', $gb->getFeatures());
+        $this->assertTrue($this->hasLog($logs, \Psr\Log\LogLevel::WARNING, 'Could not write features to cache'));
+        $this->assertFalse($this->hasLog($logs, \Psr\Log\LogLevel::ERROR, 'Failed to fetch features from API'));
+    }
+
+    public function testACacheWriteReportedAsFailedIsWarnedAbout(): void
+    {
+        [$logger, $logs] = $this->captureLogs();
+        $cache = $this->createMock(\Psr\SimpleCache\CacheInterface::class);
+        $cache->method('get')->willReturn(null);
+        $cache->method('set')->willReturn(false);
+        $response = json_encode(['features' => ['my-feature' => ['defaultValue' => true]]]);
+        [$client, $factory] = $this->makeRemoteEvalHttp((string) $response, 200, $captured);
+
+        $gb = new Growthbook([
+            'httpClient' => $client,
+            'requestFactory' => $factory,
+            'cache' => $cache,
+            'logger' => $logger,
+        ]);
+        $gb->initialize('sdk-abc123');
+
+        $this->assertTrue($gb->isOn('my-feature'));
+        $this->assertTrue($this->hasLog($logs, \Psr\Log\LogLevel::WARNING, 'Could not write features to cache'));
+        $this->assertFalse($this->hasLog($logs, \Psr\Log\LogLevel::INFO, 'Cache features and saved groups'));
+    }
+
+    public function testAFailedCacheReadStillLoadsFeaturesFromTheApi(): void
+    {
+        $cache = $this->createMock(\Psr\SimpleCache\CacheInterface::class);
+        $cache->method('get')->willThrowException(new \RuntimeException('cache backend is down'));
+        $response = json_encode(['features' => ['my-feature' => ['defaultValue' => true]]]);
+
+        foreach ([false, true] as $remoteEval) {
+            [$logger, $logs] = $this->captureLogs();
+            [$client, $factory] = $this->makeRemoteEvalHttp((string) $response, 200, $captured);
+            $gb = new Growthbook([
+                'remoteEval' => $remoteEval,
+                'httpClient' => $client,
+                'requestFactory' => $factory,
+                'cache' => $cache,
+                'logger' => $logger,
+            ]);
+            $gb->initialize('sdk-abc123', 'https://proxy.example.com');
+
+            $this->assertTrue($gb->isOn('my-feature'), $remoteEval ? 'remote eval' : 'local eval');
+            $this->assertSame(1, $captured['sendCount']);
+            $this->assertTrue($this->hasLog($logs, \Psr\Log\LogLevel::WARNING, 'Could not read features from cache'));
+        }
+    }
+
+    public function testANonStringCacheValueIsACacheMiss(): void
+    {
+        $cache = $this->createMock(\Psr\SimpleCache\CacheInterface::class);
+        $cache->method('get')->willReturn(['not' => 'a json string']);
+        $response = json_encode(['features' => ['my-feature' => ['defaultValue' => true]]]);
+        [$client, $factory] = $this->makeRemoteEvalHttp((string) $response, 200, $captured);
+
+        $gb = new Growthbook(['httpClient' => $client, 'requestFactory' => $factory, 'cache' => $cache]);
+        $gb->initialize('sdk-abc123');
+
+        $this->assertTrue($gb->isOn('my-feature'));
+    }
 }

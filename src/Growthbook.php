@@ -2326,27 +2326,22 @@ class Growthbook implements LoggerAwareInterface
 
         // First try fetching from cache
         $cachedData = null;
-        if ($this->cache) {
-            $cachedResponse = $this->cache->get($cacheKey);
-            if ($cachedResponse) {
-                $decoded = json_decode($cachedResponse, true);
-                if (is_array($decoded)) {
-                    $isFresh = isset($decoded['expiresAt']) && $decoded['expiresAt'] > time();
-                    if ($isFresh) {
-                        if (array_key_exists("features", $decoded) && is_array($decoded['features'])) {
-                            $this->log(LogLevel::INFO, "Load features from cache", ["url" => $url, "numFeatures" => count($decoded['features'])]);
-                            $this->setFeatures($decoded['features']);
-                        }
-                        if (array_key_exists("savedGroups", $decoded) && is_array($decoded['savedGroups'])) {
-                            $this->log(LogLevel::INFO, "Load saved groups from cache", ["url" => $url, "numGroups" => count($decoded['savedGroups'])]);
-                            $this->setSavedGroups($decoded['savedGroups']);
-                        }
-                        $this->initializePlugins();
-                        return;
-                    }
-                    $cachedData = $decoded;
+        $decoded = $this->readFeaturesCache($cacheKey, $url);
+        if ($decoded !== null) {
+            $isFresh = isset($decoded['expiresAt']) && $decoded['expiresAt'] > time();
+            if ($isFresh) {
+                if (array_key_exists("features", $decoded) && is_array($decoded['features'])) {
+                    $this->log(LogLevel::INFO, "Load features from cache", ["url" => $url, "numFeatures" => count($decoded['features'])]);
+                    $this->setFeatures($decoded['features']);
                 }
+                if (array_key_exists("savedGroups", $decoded) && is_array($decoded['savedGroups'])) {
+                    $this->log(LogLevel::INFO, "Load saved groups from cache", ["url" => $url, "numGroups" => count($decoded['savedGroups'])]);
+                    $this->setSavedGroups($decoded['savedGroups']);
+                }
+                $this->initializePlugins();
+                return;
             }
+            $cachedData = $decoded;
         }
 
         if (!$this->httpClient || !$this->requestFactory) {
@@ -2383,9 +2378,9 @@ class Growthbook implements LoggerAwareInterface
             // Handle 304 Not Modified - refresh cache TTL and reuse stale data
             if ($statusCode === 304 && $cachedData !== null) {
                 $this->log(LogLevel::INFO, "304 Not Modified, refreshing cache TTL", ["url" => $url]);
-                if ($this->cache && array_key_exists("features", $cachedData)) {
+                if (array_key_exists("features", $cachedData)) {
                     $cachedData['expiresAt'] = time() + $this->cacheTTL;
-                    $this->cache->set($cacheKey, json_encode($cachedData), $this->cacheTTL * 10);
+                    $this->writeFeaturesCache($cacheKey, $cachedData, $url);
                 }
                 if (array_key_exists("features", $cachedData) && is_array($cachedData['features'])) {
                     $this->setFeatures($cachedData['features']);
@@ -2419,30 +2414,30 @@ class Growthbook implements LoggerAwareInterface
                 $savedGroups = [];
             }
 
-            // Store ETag for next conditional request
-            $etag = $this->extractETagFromResponse($res);
-            if ($etag !== null) {
-                $this->etagCache->put($url, $etag);
-            }
-
-
             $this->log(LogLevel::INFO, "Load features and saved groups from URL", ["url" => $url, "numFeatures" => count($features), "numGroups" => count($savedGroups)]);
             $this->setFeatures($features);
             $this->setSavedGroups($savedGroups);
 
-            if ($this->cache) {
-                $cacheData = [
-                    'features' => $features,
-                    'savedGroups' => $savedGroups,
-                    'expiresAt' => time() + $this->cacheTTL
-                ];
-                $this->cache->set($cacheKey, json_encode($cacheData), $this->cacheTTL * 10);
+            $cacheData = [
+                'features' => $features,
+                'savedGroups' => $savedGroups,
+                'expiresAt' => time() + $this->cacheTTL
+            ];
+            if ($this->writeFeaturesCache($cacheKey, $cacheData, $url)) {
                 $this->log(LogLevel::INFO, "Cache features and saved groups", [
                     "url" => $url,
                     "numFeatures" => count($features),
                     "numGroups" => count($savedGroups),
                     "ttl" => $this->cacheTTL
                 ]);
+
+                // Store the ETag only once the payload it describes is in the cache. After a failed
+                // write the cache still holds the older payload, and a 304 to this ETag would bring
+                // that one back as current.
+                $etag = $this->extractETagFromResponse($res);
+                if ($etag !== null) {
+                    $this->etagCache->put($url, $etag);
+                }
             }
         } catch (\Throwable $e) {
             $this->log(LogLevel::ERROR, "Failed to fetch features from API", [
@@ -2462,6 +2457,58 @@ class Growthbook implements LoggerAwareInterface
         }
 
         $this->initializePlugins();
+    }
+
+    /**
+     * A cache backend that is down must not cost the SDK features the API can still serve,
+     * so a failed read counts as a miss
+     *
+     * @return array<string,mixed>|null
+     */
+    private function readFeaturesCache(string $cacheKey, string $url): ?array
+    {
+        if (!$this->cache) {
+            return null;
+        }
+        try {
+            $cachedResponse = $this->cache->get($cacheKey);
+        } catch (\Throwable $e) {
+            $this->log(LogLevel::WARNING, "Could not read features from cache", [
+                "url" => $url,
+                "error" => $e->getMessage(),
+                "errorClass" => get_class($e),
+            ]);
+            return null;
+        }
+        if (!is_string($cachedResponse) || $cachedResponse === '') {
+            return null;
+        }
+        $decoded = json_decode($cachedResponse, true);
+        return is_array($decoded) ? $decoded : null;
+    }
+
+    /**
+     * Never throws: a failed write is logged as a warning and reported by returning false, so the
+     * caller keeps the payload it just downloaded
+     *
+     * @param array<string,mixed> $data
+     */
+    private function writeFeaturesCache(string $cacheKey, array $data, string $url): bool
+    {
+        if (!$this->cache) {
+            return false;
+        }
+        try {
+            // PSR-16 lets a backend report a failed write by returning false instead of throwing
+            if ($this->cache->set($cacheKey, json_encode($data, JSON_THROW_ON_ERROR), $this->cacheTTL * 10)) {
+                return true;
+            }
+            $context = ["url" => $url, "error" => "the cache reported the write as failed"];
+        } catch (\Throwable $e) {
+            $context = ["url" => $url, "error" => $e->getMessage(), "errorClass" => get_class($e)];
+        }
+        $this->log(LogLevel::WARNING, "Could not write features to cache", $context);
+        return false;
     }
 
     private function initializePlugins(): void
@@ -2625,19 +2672,14 @@ class Growthbook implements LoggerAwareInterface
 
         // First try fetching from cache
         $cachedData = null;
-        if ($this->cache) {
-            $cachedResponse = $this->cache->get($cacheKey);
-            if ($cachedResponse) {
-                $decoded = json_decode($cachedResponse, true);
-                if (is_array($decoded)) {
-                    $isFresh = isset($decoded['expiresAt']) && $decoded['expiresAt'] > time();
-                    if ($isFresh) {
-                        $this->applyRemoteEvalData($decoded, "cache");
-                        return;
-                    }
-                    $cachedData = $decoded;
-                }
+        $decoded = $this->readFeaturesCache($cacheKey, $url);
+        if ($decoded !== null) {
+            $isFresh = isset($decoded['expiresAt']) && $decoded['expiresAt'] > time();
+            if ($isFresh) {
+                $this->applyRemoteEvalData($decoded, "cache");
+                return;
             }
+            $cachedData = $decoded;
         }
 
         if (!$this->httpClient || !$this->requestFactory) {
@@ -2700,14 +2742,11 @@ class Growthbook implements LoggerAwareInterface
             $this->setFeatures($features);
             $this->setSavedGroups($savedGroups);
 
-            if ($this->cache) {
-                $cacheData = [
-                    'features' => $features,
-                    'savedGroups' => $savedGroups,
-                    'expiresAt' => time() + $this->cacheTTL,
-                ];
-                $this->cache->set($cacheKey, json_encode($cacheData), $this->cacheTTL * 10);
-            }
+            $this->writeFeaturesCache($cacheKey, [
+                'features' => $features,
+                'savedGroups' => $savedGroups,
+                'expiresAt' => time() + $this->cacheTTL,
+            ], $url);
         } catch (\Throwable $e) {
             $this->log(LogLevel::ERROR, "Failed to fetch remote eval features from API", [
                 "url" => $url,

@@ -347,7 +347,7 @@ $trackingCallback = $growthbook->getTrackingCallback();
 
 ### Tracking Feature Usage
 
-You can also track every time a feature is evaluated using `featureUsageCallback`. Unlike `trackingCallback`, this fires for all feature evaluations — not just experiments.
+You can also track every time a feature is evaluated using `featureUsageCallback`. Unlike `trackingCallback`, this fires for all feature evaluations — not just experiments. Features forced with `withForcedFeatures()` are the exception: an override is your own value, so it is not reported here or to plugins.
 
 ```php
 $growthbook = Growthbook\Growthbook::create()
@@ -428,7 +428,7 @@ mixpanel.track("Experiment Viewed", <?=json_encode([
 
 ### Managed Event Tracking
 
-The built-in `GrowthBookTrackingPlugin` batches `Experiment Viewed` and `Feature Evaluated` events and sends them to GrowthBook's managed ingest endpoint, so you do not have to wire an analytics sink yourself.
+The built-in `GrowthBookTrackingPlugin` batches `Experiment Viewed` and `Feature Evaluated` events and sends them to GrowthBook's managed ingest endpoint, so you do not have to wire an analytics sink yourself. Features forced with `withForcedFeatures()` produce no `Feature Evaluated` event.
 
 ```php
 $growthbook = new Growthbook\Growthbook([

@@ -189,6 +189,49 @@ final class GrowthbookPluginIntegrationTest extends TestCase
         $this->assertSame('unknownFeature', $plugin->featureEvents[0]['result']->source);
     }
 
+    public function testOverriddenFeaturesAreNotReportedToPlugins(): void
+    {
+        // A forced value is the application's own, so reporting it would put QA and test
+        // overrides into the feature usage data. The JS SDK and the feature usage callback skip it.
+        $plugin = new MockPlugin();
+        $gb = $this->makeGrowthbook($plugin)
+            ->withFeatures([
+                'flag'  => ['defaultValue' => 'original'],
+                'other' => ['defaultValue' => 'real'],
+            ])
+            ->withForcedFeatures(['flag' => new FeatureResult('forced', 'override')]);
+
+        $this->assertSame('forced', $gb->getFeature('flag')->value);
+        $gb->getFeature('other');
+
+        $this->assertSame(['other'], array_column($plugin->featureEvents, 'key'));
+
+        // Once the override is lifted, the real evaluation is reported
+        $gb->setForcedFeatures([]);
+        $gb->getFeature('flag');
+
+        $this->assertSame(['other', 'flag'], array_column($plugin->featureEvents, 'key'));
+        $this->assertSame('original', $plugin->featureEvents[1]['result']->value);
+    }
+
+    public function testAnOverrideAppliesToAKeyThePayloadDoesNotHaveAndIsNotReported(): void
+    {
+        // The override is checked before the unknown-feature check, as in the JS SDK. It used to
+        // be ignored for such a key: the SDK returned null and reported an unknownFeature event.
+        $plugin = new MockPlugin();
+        $callbackKeys = [];
+        $gb = $this->makeGrowthbook($plugin)
+            ->withFeatures([])
+            ->withForcedFeatures(['newFlag' => new FeatureResult(true, 'override')])
+            ->withFeatureUsageCallback(function (string $key) use (&$callbackKeys): void {
+                $callbackKeys[] = $key;
+            });
+
+        $this->assertTrue($gb->isOn('newFlag'));
+        $this->assertSame([], $plugin->featureEvents);
+        $this->assertSame([], $callbackKeys, 'the callback and the plugins skip the same evaluations');
+    }
+
     public function testPluginNotCalledForPrerequisiteFeatureEvaluation(): void
     {
         // Prerequisite features are evaluated internally (stack != []),

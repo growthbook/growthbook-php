@@ -135,6 +135,15 @@ class Growthbook implements LoggerAwareInterface
     /** @var bool Warned once per process, since a request usually gets its own instance */
     private static $warnedMissingRemoteGroupIds = false;
 
+    /** @var array<string,mixed> The payload's interleaving experiments, keyed by experiment key */
+    private $interleavings = [];
+
+    /** @var callable|null Called with an InterleaveExposure for every interleaved impression */
+    private $interleaveExposureCallback = null;
+
+    /** @var bool Warned once per process, like the remote group ids warning */
+    private static $warnedNoInterleaveConsumer = false;
+
     /**
      * @param array<string, mixed> $options
      * @return static
@@ -147,7 +156,7 @@ class Growthbook implements LoggerAwareInterface
     }
 
     /**
-     * @param array{enabled?:bool,logger?:\Psr\Log\LoggerInterface,url?:string,attributes?:array<string,mixed>,features?:array<string,mixed>,savedGroups?:array<string,array<string,mixed>>,forcedVariations?:array<string,int>,qaMode?:bool,trackingCallback?:callable,cache?:\Psr\SimpleCache\CacheInterface,httpClient?:\Psr\Http\Client\ClientInterface,requestFactory?:\Psr\Http\Message\RequestFactoryInterface,decryptionKey?:string,forcedFeatures?:array<string, FeatureResult<mixed>>,plugins?:Plugin[],clientKey?:string,remoteEval?:bool,cacheKeyAttributes?:array<string>,remoteGroupIds?:string[]|null} $options
+     * @param array{enabled?:bool,logger?:\Psr\Log\LoggerInterface,url?:string,attributes?:array<string,mixed>,features?:array<string,mixed>,savedGroups?:array<string,array<string,mixed>>,forcedVariations?:array<string,int>,qaMode?:bool,trackingCallback?:callable,cache?:\Psr\SimpleCache\CacheInterface,httpClient?:\Psr\Http\Client\ClientInterface,requestFactory?:\Psr\Http\Message\RequestFactoryInterface,decryptionKey?:string,forcedFeatures?:array<string, FeatureResult<mixed>>,plugins?:Plugin[],clientKey?:string,remoteEval?:bool,cacheKeyAttributes?:array<string>,remoteGroupIds?:string[]|null,interleavings?:array<string,mixed>,interleaveExposureCallback?:callable} $options
      */
     public function __construct(array $options = [])
     {
@@ -177,7 +186,9 @@ class Growthbook implements LoggerAwareInterface
             "etagCacheSize",
             "remoteEval",
             "cacheKeyAttributes",
-            "remoteGroupIds"
+            "remoteGroupIds",
+            "interleavings",
+            "interleaveExposureCallback"
         ];
         $unknownOptions = array_diff(array_keys($options), $knownOptions);
         if (count($unknownOptions)) {
@@ -191,6 +202,7 @@ class Growthbook implements LoggerAwareInterface
         $this->forcedVariations = $options["forcedVariations"] ?? [];
         $this->qaMode = $options["qaMode"] ?? false;
         $this->trackingCallback = $options["trackingCallback"] ?? null;
+        $this->interleaveExposureCallback = $options["interleaveExposureCallback"] ?? null;
 
         $this->decryptionKey = $options["decryptionKey"] ?? "";
 
@@ -221,6 +233,9 @@ class Growthbook implements LoggerAwareInterface
         }
         if (array_key_exists("savedGroups", $options)) {
             $this->setSavedGroups(($options["savedGroups"]));
+        }
+        if (array_key_exists("interleavings", $options)) {
+            $this->setInterleavings($options["interleavings"]);
         }
         if (array_key_exists("remoteGroupIds", $options)) {
             $this->setRemoteGroupIds($options["remoteGroupIds"]);
@@ -490,6 +505,72 @@ class Growthbook implements LoggerAwareInterface
         $self->setFeatures($features);
 
         return $self;
+    }
+
+    /**
+     * The payload's `interleavings` section. `initialize()` sets it along with the features.
+     *
+     * @param array<string,mixed>|\stdClass $interleavings An object is accepted, as `reducePayload` returns
+     * @return static
+     */
+    public function setInterleavings(array|\stdClass $interleavings): static
+    {
+        // Nested objects too, e.g. from json_decode() without `true`, so they read like arrays
+        $this->interleavings = static::objectsToArrays((array) $interleavings);
+
+        return $this;
+    }
+
+    /**
+     * @param array<string,mixed>|\stdClass $interleavings An object is accepted, as `reducePayload` returns
+     * @return static
+     */
+    public function withInterleavings(array|\stdClass $interleavings): static
+    {
+        $self = clone $this;
+        $self->setInterleavings($interleavings);
+
+        return $self;
+    }
+
+    /**
+     * @return array<string,mixed>
+     */
+    public function getInterleavings(): array
+    {
+        return $this->interleavings;
+    }
+
+    /**
+     * Called with an InterleaveExposure for every interleaved impression, with no deduplication.
+     * Unlike the tracking callback, an exception it throws is always swallowed (and logged when
+     * a logger is set): recording an exposure must never break serving the list.
+     *
+     * @param callable(InterleaveExposure):void|null $callback
+     * @return static
+     */
+    public function setInterleaveExposureCallback(?callable $callback): static
+    {
+        $this->interleaveExposureCallback = $callback;
+
+        return $this;
+    }
+
+    /**
+     * @param callable(InterleaveExposure):void|null $callback
+     * @return static
+     */
+    public function withInterleaveExposureCallback(?callable $callback): static
+    {
+        $self = clone $this;
+        $self->setInterleaveExposureCallback($callback);
+
+        return $self;
+    }
+
+    public function getInterleaveExposureCallback(): ?callable
+    {
+        return $this->interleaveExposureCallback;
     }
 
     /**
@@ -1460,6 +1541,288 @@ class Growthbook implements LoggerAwareInterface
     }
 
     /**
+     * Merges the lists of an interleaving experiment's two rankers into one with team-draft
+     * interleaving, and reports the impression to the `interleaveExposureCallback` and the
+     * event-logging plugins. The same payload and ranking id always give the same order.
+     *
+     * The list is not interleaved, and nothing is reported, when the interleaving is not in the
+     * payload, its targeting excludes the user, the user has no value for its hash attribute,
+     * the SDK is disabled or in QA mode, the second ranker throws or an item has no id. Then one
+     * ranker's list is served and the result's `reason` says why: the first ranker's, the one
+     * the interleaving's flag names, or the fallback config's when the interleaving is not in
+     * the payload.
+     *
+     * `$getList` is called once per ranker, one after the other (PHP has no concurrency here), so
+     * a slow ranker adds to the request's time. An exception from it is re-thrown when it is for
+     * the list being served, i.e. the first ranker or the fallback config.
+     *
+     * @param string                       $key            The interleaving experiment's key
+     * @param callable(array<mixed>):iterable<mixed> $getList The ranked list for a ranker's config
+     * @param array<mixed>                 $fallbackConfig What getList gets when the interleaving is not in the payload
+     * @param array{rankingId?:string,enabled?:bool,getItemId?:callable(mixed):string,maxItems?:int|null} $options
+     *   rankingId: one id per query or impression. It seeds the draft, so reusing it, e.g. across
+     *   pages, replays the same list. Defaults to a random UUID.
+     *   enabled: false skips interleaving for this call, e.g. for a sort the user selected, and
+     *   serves the first ranker's list.
+     *   getItemId: an item's id, which must not be empty. Defaults to the item itself for strings
+     *   and numbers, otherwise its `id` key or property.
+     *   maxItems: caps the returned list.
+     * @return InterleaveResult
+     */
+    public function interleave(string $key, callable $getList, array $fallbackConfig, array $options = []): InterleaveResult
+    {
+        $unknownOptions = array_diff(array_keys($options), ["rankingId", "enabled", "getItemId", "maxItems"]);
+        if (count($unknownOptions)) {
+            trigger_error('Unknown interleave options: ' . implode(", ", $unknownOptions), E_USER_NOTICE);
+        }
+        $rankingId = (string) ($options["rankingId"] ?? "");
+        if ($rankingId === "") {
+            $rankingId = Interleave::uuid();
+        }
+        $getItemId = $options["getItemId"] ?? [Interleave::class, "defaultItemId"];
+        $maxItems = $options["maxItems"] ?? null;
+        $maxItems = $maxItems !== null && $maxItems > 0 ? (int) $maxItems : null;
+
+        $definition = $this->interleavingDefinition($key);
+        $variations = $definition["variations"] ?? [];
+
+        // maxItems caps every list this returns, not just the drafted one
+        $cap = fn(array $items): array => $maxItems === null ? $items : array_slice($items, 0, $maxItems);
+        $notInterleaved = fn(?string $variation, string $reason, array $items): InterleaveResult
+            => new InterleaveResult($cap($items), false, $variation, $reason, $rankingId);
+        // Serves one ranker's list, or the fallback config's for an index with no ranker
+        $serve = function (int $index, string $reason) use ($variations, $fallbackConfig, $getList, $notInterleaved): InterleaveResult {
+            $variation = $variations[$index] ?? null;
+            $items = static::rankedList($getList($variation === null ? $fallbackConfig : $variation["config"]));
+            return $notInterleaved($variation === null ? null : $variation["key"], $reason, $items);
+        };
+
+        // QA mode and a disabled SDK stop experiments, but not the forced rule the flag serves
+        // interleaving with
+        if (($options["enabled"] ?? true) === false || !$this->enabled || $this->qaMode) {
+            return $serve(0, InterleaveResult::REASON_DISABLED);
+        }
+        if ($definition === null || count($variations) !== 2) {
+            return $serve(-1, InterleaveResult::REASON_NO_EXPERIMENT);
+        }
+
+        /** @var mixed $flag */
+        $flag = $this->getFeature(Interleave::FEATURE_PREFIX . $key)->value;
+        $hashAttribute = $definition["hashAttribute"];
+        $hashValue = Interleave::hashValue($this->attributes[$hashAttribute] ?? null);
+        if (!is_array($flag) || !Interleave::isTruthy($flag["interleave"] ?? null)) {
+            // Without the hash attribute the flag's rule is skipped too, and the missing
+            // attribute is the cause worth reporting
+            $reason = $hashValue === null ? InterleaveResult::REASON_NO_HASH_ATTRIBUTE : InterleaveResult::REASON_NOT_TARGETED;
+            // A flag that isn't interleaving serves its value, a ranker's key
+            if (is_string($flag)) {
+                $index = array_search($flag, array_column($variations, "key"), true);
+                return $serve($index === false ? -1 : (int) $index, $reason);
+            }
+            return $serve(0, $reason);
+        }
+        if ($hashValue === null) {
+            return $serve(0, InterleaveResult::REASON_NO_HASH_ATTRIBUTE);
+        }
+
+        // The first ranker is the default, so if it throws there is nothing left to serve
+        $lists = [static::rankedList($getList($variations[0]["config"])), []];
+        try {
+            $lists[1] = static::rankedList($getList($variations[1]["config"]));
+        } catch (\Throwable $e) {
+            // A broken ranker shouldn't take the other one's list down with it
+            $this->log(LogLevel::ERROR, "Interleave ranker failed, serving the first ranker", [
+                "key" => $key,
+                "ranker" => $variations[1]["key"],
+                "error" => $e,
+            ]);
+            return $notInterleaved($variations[0]["key"], InterleaveResult::REASON_RANKER_FAILED, $lists[0]);
+        }
+
+        $ids = [[], []];
+        foreach ($lists as $ranker => $items) {
+            foreach ($items as $item) {
+                /** @var mixed $id A user callable, so not necessarily the string it should be */
+                $id = $getItemId($item);
+                $id = is_scalar($id) ? (string) $id : "";
+                if ($id === "") {
+                    $this->log(LogLevel::ERROR, "Interleave needs an id for every item, pass getItemId; serving the first ranker", ["key" => $key]);
+                    return $notInterleaved($variations[0]["key"], InterleaveResult::REASON_NO_ITEM_ID, $lists[0]);
+                }
+                $ids[$ranker][] = $id;
+            }
+        }
+
+        $seed = $definition["seed"];
+        $picks = Interleave::draft(
+            [$ids[0], $ids[1]],
+            fn(int $round): int => Interleave::firstPicker($seed, $rankingId, $round),
+            $maxItems
+        );
+        $items = [];
+        $meta = [];
+        foreach ($picks as $position => [$ranker, $index, $competitive]) {
+            $items[] = $lists[$ranker][$index];
+            $meta[] = new InterleavedItem($ids[$ranker][$index], $variations[$ranker]["key"], $position, $competitive);
+        }
+
+        $this->reportInterleaveExposure(new InterleaveExposure(
+            (int) floor(microtime(true) * 1000),
+            $definition["trackingKey"],
+            $rankingId,
+            $hashAttribute,
+            $hashValue,
+            $meta
+        ));
+
+        return new InterleaveResult($items, true, null, null, $rankingId, [
+            "experiment_id" => $definition["trackingKey"],
+            "ranking_id" => $rankingId,
+        ]);
+    }
+
+    /**
+     * The rankers of every interleaving experiment in the payload, keyed by experiment key, with
+     * the control ranker first. For pre-computing rankings in a background job, which has no
+     * user to call interleave() for: nothing is evaluated or reported.
+     *
+     * An experiment is left out when it doesn't have exactly two rankers, or when its
+     * "$interleave:" feature isn't in the payload, since it can't be interleaved then.
+     *
+     * @return array<string,array<int,array{key:string,config:array<mixed>}>>
+     */
+    public function getInterleaveRankers(): array
+    {
+        $rankers = [];
+        foreach (array_keys($this->interleavings) as $key) {
+            $forKey = $this->getInterleaveRankersForKey((string) $key);
+            if ($forKey !== []) {
+                $rankers[$key] = $forKey;
+            }
+        }
+        return $rankers;
+    }
+
+    /**
+     * The rankers of one interleaving experiment, as getInterleaveRankers() returns them, or an
+     * empty array when it can't be interleaved.
+     *
+     * @param string $key
+     * @return array<int,array{key:string,config:array<mixed>}>
+     */
+    public function getInterleaveRankersForKey(string $key): array
+    {
+        $definition = $this->interleavingDefinition($key);
+        if ($definition === null || count($definition["variations"]) !== 2) {
+            return [];
+        }
+        if (!array_key_exists(Interleave::FEATURE_PREFIX . $key, $this->features)) {
+            return [];
+        }
+        return $definition["variations"];
+    }
+
+    /**
+     * An interleaving's definition read leniently, like the other SDKs: a field of the wrong
+     * type is left empty rather than failing the call.
+     *
+     * @param string $key
+     * @return array{trackingKey:string,hashAttribute:string,seed:string,variations:array<int,array{key:string,config:array<mixed>}>}|null
+     */
+    private function interleavingDefinition(string $key): ?array
+    {
+        if (!array_key_exists($key, $this->interleavings)) {
+            return null;
+        }
+        $definition = $this->interleavings[$key];
+        $definition = is_array($definition) ? $definition : [];
+        $string = fn(array $from, string $field): string => is_string($from[$field] ?? null) ? $from[$field] : "";
+
+        $variations = [];
+        foreach (is_array($definition["variations"] ?? null) ? $definition["variations"] : [] as $variation) {
+            $variation = is_array($variation) ? $variation : [];
+            $variations[] = [
+                "key" => $string($variation, "key"),
+                "config" => is_array($variation["config"] ?? null) ? $variation["config"] : [],
+            ];
+        }
+
+        return [
+            "trackingKey" => $string($definition, "trackingKey"),
+            "hashAttribute" => $string($definition, "hashAttribute"),
+            "seed" => $string($definition, "seed"),
+            "variations" => $variations,
+        ];
+    }
+
+    /**
+     * A decoded JSON value with every object, at any depth, turned into an array.
+     *
+     * @param array<mixed> $value
+     * @return array<mixed>
+     */
+    private static function objectsToArrays(array $value): array
+    {
+        foreach ($value as $k => $v) {
+            if ($v instanceof \stdClass) {
+                $v = (array) $v;
+            }
+            if (is_array($v)) {
+                $value[$k] = static::objectsToArrays($v);
+            }
+        }
+        return $value;
+    }
+
+    /**
+     * What a getList callable returned, as a list.
+     *
+     * @param mixed $items
+     * @return array<int,mixed>
+     */
+    private static function rankedList($items): array
+    {
+        if (is_array($items)) {
+            return array_values($items);
+        }
+        if ($items instanceof \Traversable) {
+            return iterator_to_array($items, false);
+        }
+        throw new \UnexpectedValueException("interleave getList must return an array or a Traversable, got " . get_debug_type($items));
+    }
+
+    /**
+     * Sends an exposure to the callback and the event-logging plugins. Neither may break
+     * serving, so the callback's exceptions are swallowed whether or not a logger is set.
+     */
+    private function reportInterleaveExposure(InterleaveExposure $exposure): void
+    {
+        $hasEventConsumers = $this->pluginRegistry->hasEventConsumers();
+        // Built before the callback runs, so a callback changing its exposure can't change the event
+        $event = $hasEventConsumers ? $exposure->toArray() : null;
+
+        if ($this->interleaveExposureCallback) {
+            try {
+                call_user_func($this->interleaveExposureCallback, $exposure);
+            } catch (\Throwable $e) {
+                $this->log(LogLevel::ERROR, "Error calling the interleaveExposureCallback function", [
+                    "experiment" => $exposure->experimentId,
+                    "error" => $e,
+                ]);
+            }
+        } elseif (!$hasEventConsumers && $this->logger && !self::$warnedNoInterleaveConsumer) {
+            self::$warnedNoInterleaveConsumer = true;
+            $this->log(LogLevel::WARNING, "Interleave exposures are not being recorded: set interleaveExposureCallback or add an event-logging plugin", [
+                "experiment" => $exposure->experimentId,
+            ]);
+        }
+
+        if ($event !== null) {
+            $this->logEvent(Interleave::EVENT_EXPOSURE, $event);
+        }
+    }
+
+    /**
      * @param string $level
      * @param string $message
      * @param mixed  $context
@@ -1719,12 +2082,8 @@ class Growthbook implements LoggerAwareInterface
             if ($value == 0 || !is_finite($value)) {
                 return "";
             }
-            // Integral values have no decimal part, like JS (1.0 is "1")
-            if (floor($value) === $value && abs($value) < 1e21) {
-                return sprintf('%.0f', $value);
-            }
-            // Shortest form that round-trips, like JS
-            return (string) json_encode($value);
+            // As JS writes it: 1.0 is "1", 1e-7 is "1e-7"
+            return Interleave::jsString($value);
         }
         return "";
     }
@@ -1807,9 +2166,10 @@ class Growthbook implements LoggerAwareInterface
      *   prerequisites: "keep" (default) sends the prerequisites of what is kept
      *   even when the filters remove them, so the client evaluates the same as
      *   the full payload. "filter" applies the filters to them too.
-     * @return array<string,mixed> The `features`, `savedGroups` and `contextualBandits`
-     *   maps are `stdClass` when PHP would JSON-encode them as arrays (empty, or keyed
-     *   0, 1, ...). `reducePayload`, `withFeatures` and `withSavedGroups` accept them.
+     * @return array<string,mixed> The `features`, `savedGroups`, `contextualBandits` and
+     *   `interleavings` maps are `stdClass` when PHP would JSON-encode them as arrays (empty,
+     *   or keyed 0, 1, ...). `reducePayload`, `withFeatures`, `withSavedGroups` and
+     *   `withInterleavings` accept them.
      */
     public static function reducePayload(array $payload, array $options = []): array
     {
@@ -2069,6 +2429,17 @@ class Growthbook implements LoggerAwareInterface
         if ($banditMap !== null) {
             $payload['contextualBandits'] = static::toObjectMap($bandits);
         }
+        // An interleaving needs its "$interleave:" feature, so it goes when the filters removed it
+        $interleavingMap = static::fromObjectMap($payload['interleavings'] ?? null);
+        if ($interleavingMap !== null) {
+            $interleavings = [];
+            foreach ($interleavingMap as $key => $interleaving) {
+                if (array_key_exists(Interleave::FEATURE_PREFIX . $key, $features)) {
+                    $interleavings[$key] = $interleaving;
+                }
+            }
+            $payload['interleavings'] = static::toObjectMap($interleavings);
+        }
         return $payload;
     }
 
@@ -2322,7 +2693,8 @@ class Growthbook implements LoggerAwareInterface
 
         $url = rtrim(empty($this->apiHost) ? self::DEFAULT_API_HOST : $this->apiHost, "/") . "/api/features/" . $this->clientKey;
         // Update when the cache format changes to prevent issues when updating the library version
-        $cacheKey = md5($url . 'v2');
+        // v3: entries also hold the interleavings
+        $cacheKey = md5($url . 'v3');
 
         // First try fetching from cache
         $cachedData = null;
@@ -2336,6 +2708,8 @@ class Growthbook implements LoggerAwareInterface
                         if (array_key_exists("features", $decoded) && is_array($decoded['features'])) {
                             $this->log(LogLevel::INFO, "Load features from cache", ["url" => $url, "numFeatures" => count($decoded['features'])]);
                             $this->setFeatures($decoded['features']);
+                            // A payload with features and no interleavings has none, as in the other SDKs
+                            $this->setInterleavings(is_array($decoded['interleavings'] ?? null) ? $decoded['interleavings'] : []);
                         }
                         if (array_key_exists("savedGroups", $decoded) && is_array($decoded['savedGroups'])) {
                             $this->log(LogLevel::INFO, "Load saved groups from cache", ["url" => $url, "numGroups" => count($decoded['savedGroups'])]);
@@ -2352,12 +2726,7 @@ class Growthbook implements LoggerAwareInterface
         if (!$this->httpClient || !$this->requestFactory) {
             if ($cachedData !== null) {
                 $this->log(LogLevel::WARNING, "HTTP client not set, using stale cache as fallback", ["url" => $url]);
-                if (array_key_exists("features", $cachedData) && is_array($cachedData['features'])) {
-                    $this->setFeatures($cachedData['features']);
-                }
-                if (array_key_exists("savedGroups", $cachedData) && is_array($cachedData['savedGroups'])) {
-                    $this->setSavedGroups($cachedData['savedGroups']);
-                }
+                $this->applyCachedPayload($cachedData);
             } else {
                 $this->log(LogLevel::WARNING, "HTTP client or request factory not set, unable to load features from API");
             }
@@ -2387,12 +2756,7 @@ class Growthbook implements LoggerAwareInterface
                     $cachedData['expiresAt'] = time() + $this->cacheTTL;
                     $this->cache->set($cacheKey, json_encode($cachedData), $this->cacheTTL * 10);
                 }
-                if (array_key_exists("features", $cachedData) && is_array($cachedData['features'])) {
-                    $this->setFeatures($cachedData['features']);
-                }
-                if (array_key_exists("savedGroups", $cachedData) && is_array($cachedData['savedGroups'])) {
-                    $this->setSavedGroups($cachedData['savedGroups']);
-                }
+                $this->applyCachedPayload($cachedData);
                 // A warm cache answering 304 is the common path, not an error one: returning
                 // without this left the plugins unkeyed and dropping every event
                 $this->initializePlugins();
@@ -2418,6 +2782,7 @@ class Growthbook implements LoggerAwareInterface
             if (!is_array($savedGroups)) {
                 $savedGroups = [];
             }
+            $interleavings = $this->interleavingsFromResponse($parsed);
 
             // Store ETag for next conditional request
             $etag = $this->extractETagFromResponse($res);
@@ -2429,11 +2794,13 @@ class Growthbook implements LoggerAwareInterface
             $this->log(LogLevel::INFO, "Load features and saved groups from URL", ["url" => $url, "numFeatures" => count($features), "numGroups" => count($savedGroups)]);
             $this->setFeatures($features);
             $this->setSavedGroups($savedGroups);
+            $this->setInterleavings($interleavings);
 
             if ($this->cache) {
                 $cacheData = [
                     'features' => $features,
                     'savedGroups' => $savedGroups,
+                    'interleavings' => $interleavings,
                     'expiresAt' => time() + $this->cacheTTL
                 ];
                 $this->cache->set($cacheKey, json_encode($cacheData), $this->cacheTTL * 10);
@@ -2452,16 +2819,54 @@ class Growthbook implements LoggerAwareInterface
             ]);
             if ($cachedData !== null) {
                 $this->log(LogLevel::WARNING, "Using stale cache as fallback", ["url" => $url]);
-                if (array_key_exists("features", $cachedData) && is_array($cachedData['features'])) {
-                    $this->setFeatures($cachedData['features']);
-                }
-                if (array_key_exists("savedGroups", $cachedData) && is_array($cachedData['savedGroups'])) {
-                    $this->setSavedGroups($cachedData['savedGroups']);
-                }
+                $this->applyCachedPayload($cachedData);
             }
         }
 
         $this->initializePlugins();
+    }
+
+    /**
+     * Loads a cached features API response: the features, the saved groups and the interleavings.
+     *
+     * @param array<string,mixed> $data
+     * @return void
+     */
+    private function applyCachedPayload(array $data): void
+    {
+        if (array_key_exists("features", $data) && is_array($data['features'])) {
+            $this->setFeatures($data['features']);
+            // A payload with features and no interleavings has none, as in the other SDKs
+            $this->setInterleavings(is_array($data['interleavings'] ?? null) ? $data['interleavings'] : []);
+        }
+        if (array_key_exists("savedGroups", $data) && is_array($data['savedGroups'])) {
+            $this->setSavedGroups($data['savedGroups']);
+        }
+    }
+
+    /**
+     * The interleavings of a features API response. The server only sends them to SDK
+     * connections whose SDK version supports interleaving. A section that can't be decrypted is
+     * logged and dropped rather than failing the features it arrived with.
+     *
+     * @param array<string,mixed> $parsed
+     * @return array<string,mixed>
+     */
+    private function interleavingsFromResponse(array $parsed): array
+    {
+        if (array_key_exists("encryptedInterleavings", $parsed)) {
+            try {
+                $decrypted = json_decode($this->decrypt((string) $parsed["encryptedInterleavings"]), true);
+                if (is_array($decrypted)) {
+                    return $decrypted;
+                }
+                $this->log(LogLevel::WARNING, "Ignoring encrypted interleavings that are not a JSON object");
+            } catch (\Throwable $e) {
+                $this->log(LogLevel::WARNING, "Ignoring undecryptable encrypted interleavings", ["error" => $e->getMessage()]);
+            }
+            return [];
+        }
+        return is_array($parsed["interleavings"] ?? null) ? $parsed["interleavings"] : [];
     }
 
     private function initializePlugins(): void
@@ -2566,7 +2971,8 @@ class Growthbook implements LoggerAwareInterface
         // processes (e.g. Redis), where insertion order is not guaranteed.
         self::ksortRecursive($keyData);
 
-        return md5($url . "||" . json_encode($keyData) . "v2");
+        // v3: entries also hold the interleavings
+        return md5($url . "||" . json_encode($keyData) . "v3");
     }
 
     /**
@@ -2602,6 +3008,8 @@ class Growthbook implements LoggerAwareInterface
         if (array_key_exists("features", $data) && is_array($data["features"])) {
             $this->log(LogLevel::INFO, "Load remote eval features from $source", ["numFeatures" => count($data["features"])]);
             $this->setFeatures($data["features"]);
+            // A response with features and no interleavings has none, as in initialize()
+            $this->setInterleavings(is_array($data["interleavings"] ?? null) ? $data["interleavings"] : []);
         }
         if (array_key_exists("savedGroups", $data) && is_array($data["savedGroups"])) {
             $this->setSavedGroups($data["savedGroups"]);
@@ -2697,13 +3105,16 @@ class Growthbook implements LoggerAwareInterface
             $savedGroups = (array_key_exists("savedGroups", $parsed) && is_array($parsed["savedGroups"])) ? $parsed["savedGroups"] : [];
 
             $this->log(LogLevel::INFO, "Load remote eval features from URL", ["url" => $url, "numFeatures" => count($features), "numGroups" => count($savedGroups)]);
+            $interleavings = is_array($parsed["interleavings"] ?? null) ? $parsed["interleavings"] : [];
             $this->setFeatures($features);
             $this->setSavedGroups($savedGroups);
+            $this->setInterleavings($interleavings);
 
             if ($this->cache) {
                 $cacheData = [
                     'features' => $features,
                     'savedGroups' => $savedGroups,
+                    'interleavings' => $interleavings,
                     'expiresAt' => time() + $this->cacheTTL,
                 ];
                 $this->cache->set($cacheKey, json_encode($cacheData), $this->cacheTTL * 10);

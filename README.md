@@ -502,6 +502,56 @@ In addition, you can use `$growthbook->getFeature("feature-key")` to get back a 
 - **experimentResult** - The result of the experiment (if any) which was used to assign the value to the user
 - **ruleId** - The identifier of the feature rule (if any) that assigned the value (or `null`)
 
+## Interleaving
+
+Interleaving experiments (an Enterprise feature, in private beta) compare two rankers, e.g. two search or recommendation algorithms. Instead of splitting users between them, `interleave()` merges both rankers' lists into one with team-draft interleaving every time a list is shown, and reports which ranker contributed each item. The definitions arrive with the features when you call `initialize()` (encrypted payloads are supported). The server only sends them to SDK connections whose SDK version supports interleaving.
+
+```php
+$growthbook = Growthbook\Growthbook::create([
+  'attributes' => ['id' => $userId],
+  'plugins' => [new Growthbook\GrowthBookTrackingPlugin()],
+]);
+$growthbook->initialize('sdk-abc123');
+
+$res = $growthbook->interleave(
+  'search-ranking',
+  // Called once per ranker with its config from GrowthBook
+  fn(array $config) => $rankingService->rank($query, $config),
+  // What getList gets while the experiment isn't running
+  ['algorithmVersion' => 'v1']
+);
+
+// Show $res->result in order. Log engagement with the ids the analysis joins on:
+$growthbook->logEvent('Product Clicked', $res->eventProperties($product['id']));
+```
+
+Exposures go out as `Interleave Exposure` events through the tracking plugin, or any plugin that implements `Growthbook\EventLoggingPlugin`. To send them to your own warehouse, set a callback instead:
+
+```php
+$growthbook->setInterleaveExposureCallback(function (Growthbook\InterleaveExposure $e) {
+  // $e->experimentId, $e->rankingId, $e->hashValue, $e->items (or $e->toArray())
+});
+```
+
+The options you can pass as the fourth argument:
+
+| Option | Default | Use it to |
+| --- | --- | --- |
+| `rankingId` | a random UUID | Keep one id per query and reuse it across pages: the same payload and `rankingId` always give the same order |
+| `getItemId` | the item itself for strings and numbers, otherwise its `id` key or property | Name the id yourself, e.g. `fn($p) => $p->sku` |
+| `maxItems` | no cap | Draft only the first page of long lists |
+| `enabled` | `true` | Skip interleaving for one call, e.g. when the user picked a sort order |
+
+Good to know:
+
+- A list is only interleaved (`$res->inExperiment`) when the experiment is running and targets the user. Otherwise the first ranker's list is served, or the fallback config's when the experiment is not in the payload, and no exposure is reported. `$res->reason` says why, e.g. `InterleaveResult::REASON_NO_EXPERIMENT` for a mistyped key or features that haven't loaded, and `InterleaveResult::REASON_NO_HASH_ATTRIBUTE` for an instance without the user's attributes.
+- `getList` is called for both rankers **one after the other**, so the request waits for both. Bound your ranking calls with a timeout.
+- If the second ranker throws, the first one's list is served; if the first one (or the fallback) throws, `interleave()` re-throws.
+- Every item needs a non-empty id; otherwise the first ranker's list is served.
+- Exposures are reported once per interleaved call, with no deduplication. An exception from the exposure callback is always swallowed (and logged when a logger is set), unlike the tracking callback: recording an exposure must never break serving. With no callback and no event-logging plugin, a warning is logged once.
+- Don't re-sort or filter `$res->result`: the analysis only compares items both rankers competed for.
+- `getInterleaveRankers()` and `getInterleaveRankersForKey($key)` return every ranker's config without evaluating anything, for pre-computing rankings in a background job.
+
 ## Sticky Bucketing
 
 By default GrowthBook does not persist assigned experiment variations for a user. We rely on deterministic hashing to ensure that the same user attributes always map to the same experiment variation. However, there are cases where this isn't good enough. For example, if you change targeting conditions in the middle of an experiment, users may stop being shown a variation even if they were previously bucketed into it.

@@ -511,6 +511,18 @@ final class InterleaveTest extends TestCase
         $this->assertSame($expected, Interleave::hashValue($value));
     }
 
+    /**
+     * @dataProvider jsNumberProvider
+     */
+    public function testFloatHashAttributesBucketLikeJs(float $value, string $expected): void
+    {
+        $gb = new Growthbook([
+            'attributes' => ['id' => $value],
+            'features' => ['f' => ['defaultValue' => 0, 'rules' => [['variations' => [0, 1], 'hashVersion' => 2, 'seed' => 's']]]],
+        ]);
+        $this->assertSame($expected, $gb->getFeature('f')->experimentResult?->hashValue);
+    }
+
     public function testInitializeIgnoresACacheEntryFromBeforeInterleavings(): void
     {
         $url = 'https://cdn.growthbook.io/api/features/sdk-abc';

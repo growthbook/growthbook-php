@@ -2082,12 +2082,8 @@ class Growthbook implements LoggerAwareInterface
             if ($value == 0 || !is_finite($value)) {
                 return "";
             }
-            // Integral values have no decimal part, like JS (1.0 is "1")
-            if (floor($value) === $value && abs($value) < 1e21) {
-                return sprintf('%.0f', $value);
-            }
-            // Shortest form that round-trips, like JS
-            return (string) json_encode($value);
+            // As JS writes it: 1.0 is "1", 1e-7 is "1e-7"
+            return Interleave::jsString($value);
         }
         return "";
     }

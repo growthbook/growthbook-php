@@ -3020,6 +3020,44 @@ final class GrowthbookTest extends TestCase
         $this->assertFalse($this->hasLog($logs, \Psr\Log\LogLevel::INFO, 'Cache features and saved groups'));
     }
 
+    public function testAFailedCacheWriteDoesNotStoreTheETag(): void
+    {
+        // The cache still holds the older payload after a failed write. Sending this response's
+        // ETag next time would let a 304 bring that older payload back as current.
+        $respStream = $this->createMock(\Psr\Http\Message\StreamInterface::class);
+        $respStream->method('getContents')->willReturn(json_encode(['features' => ['my-feature' => ['defaultValue' => true]]]));
+        $mockResponse = $this->createMock(\Psr\Http\Message\ResponseInterface::class);
+        $mockResponse->method('getStatusCode')->willReturn(200);
+        $mockResponse->method('getBody')->willReturn($respStream);
+        $mockResponse->method('hasHeader')->with('ETag')->willReturn(true);
+        $mockResponse->method('getHeader')->with('ETag')->willReturn(['"fresh-etag"']);
+
+        $mockClient = $this->createMock(\Psr\Http\Client\ClientInterface::class);
+        $mockClient->method('sendRequest')->willReturn($mockResponse);
+
+        $sentHeaders = [];
+        $mockRequest = $this->createMock(\Psr\Http\Message\RequestInterface::class);
+        $mockRequest->method('withHeader')->willReturnCallback(function ($name) use (&$sentHeaders, &$mockRequest) {
+            $sentHeaders[] = $name;
+            return $mockRequest;
+        });
+        $mockFactory = $this->createMock(\Psr\Http\Message\RequestFactoryInterface::class);
+        $mockFactory->method('createRequest')->willReturn($mockRequest);
+
+        $gb = new Growthbook([
+            'httpClient' => $mockClient,
+            'requestFactory' => $mockFactory,
+            'cache' => $this->staleCacheThatCannotBeWritten(),
+        ]);
+
+        $gb->initialize('sdk-abc123');
+        $this->assertTrue($gb->isOn('my-feature'));
+
+        $sentHeaders = [];
+        $gb->initialize('sdk-abc123');
+        $this->assertNotContains('If-None-Match', $sentHeaders);
+    }
+
     public function testAFailedCacheWriteKeepsTheFreshRemoteEvalPayload(): void
     {
         [$logger, $logs] = $this->captureLogs();

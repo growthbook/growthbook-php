@@ -2414,13 +2414,6 @@ class Growthbook implements LoggerAwareInterface
                 $savedGroups = [];
             }
 
-            // Store ETag for next conditional request
-            $etag = $this->extractETagFromResponse($res);
-            if ($etag !== null) {
-                $this->etagCache->put($url, $etag);
-            }
-
-
             $this->log(LogLevel::INFO, "Load features and saved groups from URL", ["url" => $url, "numFeatures" => count($features), "numGroups" => count($savedGroups)]);
             $this->setFeatures($features);
             $this->setSavedGroups($savedGroups);
@@ -2437,6 +2430,14 @@ class Growthbook implements LoggerAwareInterface
                     "numGroups" => count($savedGroups),
                     "ttl" => $this->cacheTTL
                 ]);
+
+                // Store the ETag only once the payload it describes is in the cache. After a failed
+                // write the cache still holds the older payload, and a 304 to this ETag would bring
+                // that one back as current.
+                $etag = $this->extractETagFromResponse($res);
+                if ($etag !== null) {
+                    $this->etagCache->put($url, $etag);
+                }
             }
         } catch (\Throwable $e) {
             $this->log(LogLevel::ERROR, "Failed to fetch features from API", [

@@ -609,6 +609,9 @@ final class InterleaveTest extends TestCase
 
         $request = $this->createMock(\Psr\Http\Message\RequestInterface::class);
         $request->method('withHeader')->willReturnSelf();
+        // Set explicitly: psr/http-message 1.0 (the --prefer-lowest CI job) declares no return
+        // types, so an unconfigured getBody() returns null and remote eval's body write throws
+        $request->method('getBody')->willReturn($this->createMock(\Psr\Http\Message\StreamInterface::class));
         $factory = $this->createMock(\Psr\Http\Message\RequestFactoryInterface::class);
         $factory->method('createRequest')->willReturn($request);
 

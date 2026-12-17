@@ -914,6 +914,33 @@ final class GrowthbookTest extends TestCase
         $this->assertSame('forcedFeature', $featureResult->source);
     }
 
+    public function testForcedParentMissingFromThePayloadSatisfiesAPrerequisite(): void
+    {
+        // The override is checked before the unknown-feature check, as in the JS SDK, so a
+        // prerequisite sees the forced value of a parent the payload does not have (yet)
+        $features = [
+            'child' => [
+                'defaultValue' => 'default',
+                'rules' => [
+                    [
+                        'parentConditions' => [
+                            ['id' => 'parent', 'condition' => ['value' => true]]
+                        ],
+                        'force' => 'from-rule',
+                    ]
+                ]
+            ],
+        ];
+
+        $gb = Growthbook::create()->withFeatures($features);
+        $this->assertSame('default', $gb->getFeature('child')->value, 'an unknown parent fails the prerequisite');
+
+        $gb = $gb->withForcedFeatures(['parent' => new FeatureResult(true, 'override')]);
+        $result = $gb->getFeature('child');
+        $this->assertSame('from-rule', $result->value);
+        $this->assertSame('force', $result->source);
+    }
+
     public function testInlineExperiment(): void
     {
         $condition = ['country' => 'US'];

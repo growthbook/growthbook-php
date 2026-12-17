@@ -78,6 +78,19 @@ final class PluginRegistry
         return $this->plugins !== [];
     }
 
+    /**
+     * Whether any plugin takes custom events (see EventLoggingPlugin).
+     */
+    public function hasEventConsumers(): bool
+    {
+        foreach ($this->plugins as $plugin) {
+            if ($plugin instanceof EventLoggingPlugin) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     public function generation(): int
     {
         return $this->generation;
